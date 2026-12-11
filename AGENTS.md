@@ -5,21 +5,22 @@
 ## 这是什么
 
 KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制）。
-本地部署目录与本仓库保持拉齐，改代码、构建、部署、推送都在这一套布局里完成。
+本地只保留运行二进制、脚本和文档；源码只存 GitHub，修改时临时克隆、改完部署推送后删除克隆。
 
 ## 本地布局（部署目录）
 
 ```
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
-├── mouse-sidekey-rust   运行中的二进制（不要直接改它，改 source 后覆盖）
+├── mouse-sidekey-rust   运行中的二进制
 ├── mouse-sidekey.sh     启动脚本（start/stop/restart/status/logs/run）
-├── README.md            部署目录副本，与 source/README.md 拉齐
-├── AGENTS.md            本文件副本，与 source/AGENTS.md 拉齐
-└── source/              本 GitHub 仓库的本地克隆（改代码在这里）
+├── README.md            使用说明
+└── AGENTS.md            本文件：交接、约束与修改流程
     ├── src/main.rs      全部逻辑（单文件）
     ├── tests/           shell 端到端测试脚本
     └── Cargo.toml / Cargo.lock
 ```
+
+源码不在本地留存，只在下面 GitHub 私有仓库；需要修改时临时克隆到 `/tmp`，部署推送后删除。
 
 - GitHub（私有）：https://github.com/lhuanyun/mouse-sidekey-rust （`master`）
 - 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
@@ -50,19 +51,22 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 ## 改代码流程
 
 ```bash
-cd /home/lhuanyun/lhy_linuxapp/mouse-sidekey/source
+# 源码只存 GitHub，本地不留副本；每次修改临时克隆到 /tmp
+ALL_PROXY=socks5h://127.0.0.1:1080 git clone https://github.com/lhuanyun/mouse-sidekey-rust.git /tmp/mouse-sidekey-rust
+cd /tmp/mouse-sidekey-rust
 # 改 src/main.rs；纯逻辑必须加 #[cfg(test)] 单测
 cargo test
 cargo build --release
 ./target/release/mouse-sidekey-rust selftest
 sh tests/run_tests.sh        # 会真实映射约 3 秒透明覆盖层，期间勿做重要操作
-cp target/release/mouse-sidekey-rust ../mouse-sidekey-rust
-../mouse-sidekey.sh restart
+cp target/release/mouse-sidekey-rust /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust
+/home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh restart
 # 按改动范围实测：桌面 X1 音量 / X2 菜单、应用内两键保持原生、焦点恢复
 git add -A && git commit -m "..."
 ALL_PROXY=socks5h://127.0.0.1:1080 git push
-rm -rf target                # 清理本地编译产物
-# 改了 README.md / AGENTS.md 时同步复制一份到上级部署目录保持拉齐
+# 改了 README.md / AGENTS.md 时先复制到部署目录保持拉齐，然后删除临时克隆（含编译产物 target）
+cp README.md AGENTS.md /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
+rm -rf /tmp/mouse-sidekey-rust
 ```
 
 ## 已知限制

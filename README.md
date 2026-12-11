@@ -10,11 +10,12 @@
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
 ├── mouse-sidekey-rust   运行中的二进制
 ├── mouse-sidekey.sh     启动脚本（无参数默认 start，兼容 KDE“添加脚本”自启）
-├── README.md / AGENTS.md   与 source/ 内同名文件拉齐（改文档后同步两边）
-└── source/              本仓库的本地克隆（改代码、构建、推送都在这里）
+├── README.md            本文档
+└── AGENTS.md            交接说明：约束与修改流程
 ```
 
-后续修改的完整流程和不可破坏的约束见 `AGENTS.md`。
+源码不在本地留存，只在 GitHub 私有仓库（见下方构建说明）；需要改代码时临时克隆到 `/tmp`，
+部署推送后删除克隆。后续修改的完整流程和不可破坏的约束见 `AGENTS.md`。
 
 ## 功能
 
