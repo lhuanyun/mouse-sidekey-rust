@@ -1,6 +1,7 @@
 #!/bin/sh
 # mouse-sidekey-rust 启动脚本（替代 systemd 服务）
 # 用法: mouse-sidekey.sh start|stop|restart|status|logs|run
+# 无参数时默认 start（供 KDE“添加脚本”自启直接运行本文件）
 set -eu
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
@@ -76,7 +77,7 @@ stop() {
   echo "已停止 pid=$pid"
 }
 
-case "${1:-status}" in
+case "${1:-start}" in
   start) start ;;
   stop) stop ;;
   restart)
