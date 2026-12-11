@@ -4,6 +4,11 @@
 # 无参数时默认 start（供 KDE“添加脚本”自启直接运行本文件）
 set -eu
 
+# 一律不继承会话里的代理：本程序及其子进程（radial-menu / command_board 等）只做
+# 本地与局域网操作（如 192.168.66.1 的排插状态源），带 http_proxy/all_proxy
+# 会让这些请求走代理超时，面板状态卡片全变「…」。
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY ftp_proxy FTP_PROXY
+
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 if [ -n "${MOUSE_SIDEKEY_BIN:-}" ]; then
   BIN="$MOUSE_SIDEKEY_BIN"

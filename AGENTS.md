@@ -14,13 +14,15 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 ├── mouse-sidekey-rust   运行中的二进制
 ├── mouse-sidekey.sh     启动脚本（start/stop/restart/status/logs/run）
 ├── README.md            使用说明
-└── AGENTS.md            本文件：交接、约束与修改流程
+├── AGENTS.md            本文件：交接、约束与修改流程
+└── repo/                 源码仓库克隆（常驻，保留 .git）
     ├── src/main.rs      全部逻辑（单文件）
     ├── tests/           shell 端到端测试脚本
     └── Cargo.toml / Cargo.lock
 ```
 
-源码不在本地留存，只在下面 GitHub 私有仓库；需要修改时临时克隆到 `/tmp`，部署推送后删除。
+源码常驻在 `repo/`（下面 GitHub 私有仓库的克隆，保留 `.git`），直接在里面改、编译、推送；
+`repo/target/` 只是本机编译缓存，清理时删它即可，源码与历史保留。
 
 - GitHub（私有）：https://github.com/lhuanyun/mouse-sidekey-rust （`master`）
 - 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
@@ -47,26 +49,32 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
    无离散时用 `axis` 兜底，`AXIS_PER_NOTCH = 15.0`（实测原始 axis 每格 15.0）。方向：>0 为向下滚（音量 −）。
 6. **音量会话**：`VolumeSession` 缓存当前值、100ms 合并刷写、退出时 flush、钳制 0–100；
    evdev 数值一律按有符号解析（历史无符号 bug 导致音量冲爆）。
+7. **子进程不继承代理**：`mouse-sidekey.sh` 启动前 `unset http_proxy/...`，
+   `spawn_detached()` 对子进程 `env_remove` 全部代理变量（`PROXY_VARS`）。
+   会话代理（`127.0.0.1:1081`）会让 radial-menu / command_board 里的局部网请求
+   走代理超时（Board 卡片全变「…」）；radial-menu 的 `proc::sh()` 和
+   `command_board.py` 里也有对应清理/绕过，三处都不能删。
 
 ## 改代码流程
 
 ```bash
-# 源码只存 GitHub，本地不留副本；每次修改临时克隆到 /tmp
-ALL_PROXY=socks5h://127.0.0.1:1080 git clone https://github.com/lhuanyun/mouse-sidekey-rust.git /tmp/mouse-sidekey-rust
-cd /tmp/mouse-sidekey-rust
+# 源码常驻 repo/；在这里改、测、推送，不要再用 /tmp 临时克隆
+cd /home/lhuanyun/lhy_linuxapp/mouse-sidekey/repo
 # 改 src/main.rs；纯逻辑必须加 #[cfg(test)] 单测
 cargo test
 cargo build --release
 ./target/release/mouse-sidekey-rust selftest
 sh tests/run_tests.sh        # 会真实映射约 3 秒透明覆盖层，期间勿做重要操作
+# 先停再拷：运行中的二进制不能被覆写（ETXTBSY）
+/home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh stop
 cp target/release/mouse-sidekey-rust /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust
-/home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh restart
+cp mouse-sidekey.sh /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh
+/home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh start
 # 按改动范围实测：桌面 X1 音量 / X2 菜单、应用内两键保持原生、焦点恢复
-git add -A && git commit -m "..."
-ALL_PROXY=socks5h://127.0.0.1:1080 git push
-# 改了 README.md / AGENTS.md 时先复制到部署目录保持拉齐，然后删除临时克隆（含编译产物 target）
+git add -A && git commit -m "..." && git push
+# 改了 README.md / AGENTS.md 时同步到部署目录，然后清理编译缓存（保留源码）
 cp README.md AGENTS.md /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
-rm -rf /tmp/mouse-sidekey-rust
+rm -rf target
 ```
 
 ## 已知限制

@@ -173,8 +173,23 @@ fn run_ok(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// 代理环境变量一律不继承给子进程：本程序与它拉起的外部程序（radial-menu、
+/// command_board 等）只做本地/局域网操作，会话里的 http_proxy/all_proxy
+/// 会让子程序里的局域网请求走代理超时。
+const PROXY_VARS: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
 /// 脱离托管地启动子进程并由短命线程回收它，避免僵尸进程。
 fn spawn_detached(mut cmd: Command) {
+    for k in PROXY_VARS {
+        cmd.env_remove(k);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

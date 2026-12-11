@@ -11,11 +11,12 @@
 ├── mouse-sidekey-rust   运行中的二进制
 ├── mouse-sidekey.sh     启动脚本（无参数默认 start，兼容 KDE“添加脚本”自启）
 ├── README.md            本文档
-└── AGENTS.md            交接说明：约束与修改流程
+├── AGENTS.md            交接说明：约束与修改流程
+└── repo/                源码仓库克隆（常驻，保留 .git，可直接改/编译/推送）
 ```
 
-源码不在本地留存，只在 GitHub 私有仓库（见下方构建说明）；需要改代码时临时克隆到 `/tmp`，
-部署推送后删除克隆。后续修改的完整流程和不可破坏的约束见 `AGENTS.md`。
+源码常驻在 `repo/`（GitHub 私有仓库的克隆）；`repo/target/` 只是本机编译缓存，
+清理时删它即可，源码与 git 历史保留。后续修改流程和不可破坏的约束见 `AGENTS.md`。
 
 ## 功能
 
@@ -36,6 +37,19 @@
   `kdotool windowactivate` 还回原窗口，所以菜单/覆盖层可见期间焦点仍在原应用。
 - 启动 radial-menu 只是拉起外部进程，不向其索要焦点。
 - 测试脚本用 `kdotool getactivewindow` 在覆盖层出现前后对比焦点 id 并断言不变。
+
+## 子进程不继承代理（硬性要求）
+
+侧键程序及其拉起的外部命令（`radial-menu`、`command_board.py` 等）**一律不继承会话代理**：
+
+- `mouse-sidekey.sh` 启动前 `unset http_proxy https_proxy all_proxy ...`
+- `src/main.rs` 的 `spawn_detached()` 对子进程 `env_remove` 全部代理变量（`PROXY_VARS`）
+- radial-menu 的 `src/proc.rs` `sh()` 同样清除；`command_board.py` 自带
+  `ProxyHandler({})` 与 `curl --noproxy '*'` 兜底
+
+原因：会话环境里带 `http_proxy/all_proxy=http://127.0.0.1:1081`，会让局部网请求
+（如 Board 面板的状态源 `192.168.66.1:58118`）走代理超时，卡片全变「…」、按钮里的
+`curl` 也失效。删掉这几处清理逻辑会让 Board 面板再次失常。
 
 ## 设计要点
 
