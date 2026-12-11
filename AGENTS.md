@@ -1,0 +1,82 @@
+# AGENTS.md — mouse-sidekey-rust 交接说明
+
+写给以后修改本项目的 AI / 维护者。先读完再动手，尤其是「不可破坏的约束」。
+
+## 这是什么
+
+KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制）。
+本地部署目录与本仓库保持拉齐，改代码、构建、部署、推送都在这一套布局里完成。
+
+## 本地布局（部署目录）
+
+```
+/home/lhuanyun/lhy_linuxapp/mouse-sidekey/
+├── mouse-sidekey-rust   运行中的二进制（不要直接改它，改 source 后覆盖）
+├── mouse-sidekey.sh     启动脚本（start/stop/restart/status/logs/run）
+├── README.md            部署目录副本，与 source/README.md 拉齐
+├── AGENTS.md            本文件副本，与 source/AGENTS.md 拉齐
+└── source/              本 GitHub 仓库的本地克隆（改代码在这里）
+    ├── src/main.rs      全部逻辑（单文件）
+    ├── tests/           shell 端到端测试脚本
+    └── Cargo.toml / Cargo.lock
+```
+
+- GitHub（私有）：https://github.com/lhuanyun/mouse-sidekey-rust （`master`）
+- 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
+- **不要装 systemd 服务**：用户明确要求用脚本运行；`mouse-sidekey*` 的 user unit 已删，不要加回来。
+
+## 功能映射（已对调，勿改回去）
+
+- **X1 后退键 (275)**：指针在**桌面**时进音量模式（滚轮调音量 + OSD）
+- **X2 前进键 (276)**：指针在**桌面**时唤出 radial-menu 并归中
+- 指针在应用窗口内：两键都忽略，保持原生后退/前进
+
+常量在 `src/main.rs`：`MENU_BTN = 276`、`VOLUME_BTN = 275`，有单测锁定。
+
+## 不可破坏的约束
+
+1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
+2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
+3. **ClickToFocus 焦点恢复**：KWin 默认点击聚焦，侧键按在桌面上会把焦点切到桌面窗口。
+   daemon 每 250ms 用 `poll_active()` 记录非桌面活跃窗口，触发后 `restore_focus()` 用
+   `kdotool windowactivate` 还回。改触发路径必须保留这一步（菜单和音量两条都要）。
+4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）是菜单归中依赖的 socket 来源，
+   用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
+5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；
+   无离散时用 `axis` 兜底，`AXIS_PER_NOTCH = 15.0`（实测原始 axis 每格 15.0）。方向：>0 为向下滚（音量 −）。
+6. **音量会话**：`VolumeSession` 缓存当前值、100ms 合并刷写、退出时 flush、钳制 0–100；
+   evdev 数值一律按有符号解析（历史无符号 bug 导致音量冲爆）。
+
+## 改代码流程
+
+```bash
+cd /home/lhuanyun/lhy_linuxapp/mouse-sidekey/source
+# 改 src/main.rs；纯逻辑必须加 #[cfg(test)] 单测
+cargo test
+cargo build --release
+./target/release/mouse-sidekey-rust selftest
+sh tests/run_tests.sh        # 会真实映射约 3 秒透明覆盖层，期间勿做重要操作
+cp target/release/mouse-sidekey-rust ../mouse-sidekey-rust
+../mouse-sidekey.sh restart
+# 按改动范围实测：桌面 X1 音量 / X2 菜单、应用内两键保持原生、焦点恢复
+git add -A && git commit -m "..."
+ALL_PROXY=socks5h://127.0.0.1:1080 git push
+rm -rf target                # 清理本地编译产物
+# 改了 README.md / AGENTS.md 时同步复制一份到上级部署目录保持拉齐
+```
+
+## 已知限制
+
+- 侧键按下的那一下仍会到达当前窗口（被动监听固有限制）；桌面那下靠上述焦点恢复补救。
+- 音量模式期间的点击会被覆盖层吞掉并退出模式。
+- 只建一个 layer surface（输出由合成器决定），多屏坐标按 `wl_output` geometry 偏移换算。
+- 桌面判定依赖 `kdotool`：窗口 class 为 `plasmashell` 且几何 ≈ 屏幕逻辑尺寸。
+- 菜单圆心预测里的 `EDGE_MARGIN=158` 必须与 radial-menu 源码 `src/config.rs` 一致。
+
+## 外部依赖
+
+- radial-menu 二进制：`~/lhy_linuxapp/memo_rust/target/release/radial-menu`
+  （其源码在 GitHub `lhuanyun/memo_rust`，不在本项目内，本项目只负责拉起它并归中指针）
+- 工具：`kdotool`、`ydotool`、`wpctl`、`qdbus6`、`kscreen-doctor`
+- 设备默认路径：`/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse`
+  （测试用 `MOUSE_SIDEKEY_DEVICE` 环境变量可临时指向 ydotool 虚拟设备）
