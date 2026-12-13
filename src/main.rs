@@ -19,7 +19,8 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::io::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -59,7 +60,7 @@ const BTN_MIDDLE: u16 = 274;
 const BTN_BACK: u16 = 275; // X1 后退键 BTN_SIDE
 const BTN_FORWARD: u16 = 276; // X2 前进键 BTN_EXTRA
 const MENU_BTN: u16 = BTN_FORWARD;
-const PLAYPAUSE_BTN: u16 = BTN_BACK;
+const VOLUME_BTN: u16 = BTN_BACK;
 const BTN_NAMES: [(u16, &str); 3] = [(BTN_MIDDLE, "中键"), (BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
 
 const VOLUME_STEP: i32 = 5;
@@ -67,6 +68,7 @@ const VOLUME_EXIT_MOVE: f64 = 10.0;
 const VOLUME_TIMEOUT: f64 = 3.0;
 const MOVE_SETTLE_SECONDS: f64 = 1.0;
 const OVERLAY_MAX_SECONDS: f64 = 15.0;
+const OVERLAY_HARD_SECONDS: f64 = 20.0;
 const MENU_SHOW_WAIT_MS: u64 = 80;
 const RECENTER_TOL: f64 = 2.0;
 const SCREEN_CACHE_SEC: f64 = 60.0;
@@ -258,98 +260,6 @@ fn adjust_volume(delta_pct: i32, show_osd: bool) -> Option<i32> {
         show_volume_osd(target);
     }
     Some(target)
-}
-
-/// 解析 `wpctl get-volume` 输出：`Volume: 0.12` 或 `Volume: 0.12 [MUTED]`。
-fn parse_wpctl_volume(out: &str) -> Option<(i32, bool)> {
-    let line = out.lines().next()?.trim();
-    let rest = line.strip_prefix("Volume:")?.trim();
-    let muted = rest.contains("[MUTED]");
-    let num: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let v: f64 = num.parse().ok()?;
-    let pct = (v * 100.0).round() as i32;
-    (0..=1000).contains(&pct).then_some((pct, muted))
-}
-
-fn volume_state() -> Option<(i32, bool)> {
-    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
-    parse_wpctl_volume(&raw)
-}
-
-fn show_muted_osd() {
-    let mut cmd = Command::new(QDBUS);
-    cmd.args([
-        "org.kde.plasmashell",
-        "/org/kde/osdService",
-        "org.kde.osdService.showText",
-        "audio-volume-muted",
-        "已静音",
-    ]);
-    spawn_detached(cmd);
-}
-
-/// 静音 / 取消静音，返回切换后的 (音量百分比, 是否静音)。
-fn toggle_mute() -> Option<(i32, bool)> {
-    if !run_ok(&[WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
-        return None;
-    }
-    let (pct, muted) = volume_state()?;
-    if muted {
-        show_muted_osd();
-    } else {
-        show_volume_osd(pct);
-    }
-    Some((pct, muted))
-}
-
-fn mpris_playback_status(service: &str) -> Option<String> {
-    let raw = run_output(
-        &[
-            QDBUS,
-            service,
-            "/org/mpris/MediaPlayer2",
-            "org.freedesktop.DBus.Properties.Get",
-            "org.mpris.MediaPlayer2.Player",
-            "PlaybackStatus",
-        ],
-        1500,
-    );
-    let s = raw.trim();
-    (!s.is_empty()).then(|| s.to_string())
-}
-
-/// 通过 MPRIS 切换播放/暂停：优先正在播放的播放器，其次暂停中的。
-fn play_pause() -> bool {
-    let raw = run_output(&[QDBUS], 1500);
-    let mut playing: Option<String> = None;
-    let mut paused: Option<String> = None;
-    for line in raw.lines() {
-        let svc = line.trim();
-        if !svc.starts_with("org.mpris.MediaPlayer2.") || svc.contains("playerctld") {
-            continue;
-        }
-        match mpris_playback_status(svc).as_deref() {
-            Some("Playing") => {
-                playing.get_or_insert_with(|| svc.to_string());
-            }
-            Some("Paused") => {
-                paused.get_or_insert_with(|| svc.to_string());
-            }
-            _ => {}
-        }
-    }
-    let Some(svc) = playing.or(paused) else {
-        return false;
-    };
-    run_ok(&[
-        QDBUS,
-        &svc,
-        "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player.PlayPause",
-    ])
 }
 
 /// 音量会话：缓存当前音量、合并短时多次调节、限频刷写（与 Python 版同语义）。
@@ -627,13 +537,7 @@ impl OverlayState {
     }
 
     fn tick(&mut self) {
-        if self.exited {
-            return;
-        }
-        if let Some(s) = &mut self.session {
-            s.flush_if_due();
-        }
-        if self.shield {
+        if self.exited || self.shield {
             return;
         }
         let now = Instant::now();
@@ -647,25 +551,22 @@ impl OverlayState {
                 return;
             }
         }
+        if let Some(s) = &mut self.session {
+            s.flush_if_due();
+        }
     }
 
     fn process_frame(&mut self) {
+        if self.shield {
+            self.frame_discrete = 0;
+            self.frame_axis = 0.0;
+            return;
+        }
         let discrete = self.frame_discrete;
         let axis = self.frame_axis;
         self.frame_discrete = 0;
         self.frame_axis = 0.0;
         let steps = scroll_steps_from_frame(discrete, axis, &mut self.axis_acc);
-        if self.shield {
-            // 垫层常驻：桌面滚轮直接调音量，不需要先按侧键进音量模式。
-            if !steps.is_empty() {
-                if let Some(s) = &mut self.session {
-                    for step in &steps {
-                        s.add(step * VOLUME_STEP);
-                    }
-                }
-            }
-            return;
-        }
         let now = Instant::now();
         self.last_activity = now;
         if self.test_mode || !steps.is_empty() {
@@ -1010,7 +911,7 @@ fn run_overlay(
         frame_axis: 0.0,
         frame_discrete: 0,
         axis_acc: 0.0,
-        session: if test_mode { None } else { Some(VolumeSession::new()) },
+        session: if test_mode || shield { None } else { Some(VolumeSession::new()) },
     };
 
     let conn = match Connection::connect_to_env() {
@@ -1078,6 +979,7 @@ fn run_overlay(
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
+            d.kill_overlay_if_stuck();
             for code in std::mem::take(&mut state.pressed) {
                 d.on_button(code);
             }
@@ -1148,40 +1050,94 @@ fn sleep_unless_stop(ms: u64) {
 #[derive(Debug, PartialEq)]
 enum Action {
     Menu,
-    PlayPause,
-    ToggleMute,
+    Volume,
 }
 
 fn button_action(code: u16) -> Option<Action> {
     match code {
-        MENU_BTN => Some(Action::Menu),
-        PLAYPAUSE_BTN => Some(Action::PlayPause),
-        BTN_MIDDLE => Some(Action::ToggleMute),
+        BTN_MIDDLE | MENU_BTN => Some(Action::Menu),
+        VOLUME_BTN => Some(Action::Volume),
         _ => None,
     }
 }
 
 struct Daemon {
+    overlay: Option<(Child, Instant)>,
     cache: Option<ScreenCache>,
 }
 
 impl Daemon {
-    fn on_button(&mut self, code: u16) {
-        let Some(action) = button_action(code) else { return };
-        match action {
-            Action::Menu => on_menu_button(code, "桌面", &mut self.cache),
-            Action::PlayPause => {
-                if play_pause() {
-                    println!("按键[{}] → 播放/暂停", btn_name(code));
-                } else {
-                    println!("按键[{}] → 播放/暂停（没有可用的播放器）", btn_name(code));
+    fn overlay_active(&mut self) -> bool {
+        if let Some((child, _)) = &mut self.overlay {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    println!("音量覆盖层已退出（code={status}）");
+                    self.overlay = None;
+                    false
+                }
+                Ok(None) => true,
+                Err(_) => {
+                    self.overlay = None;
+                    false
                 }
             }
-            Action::ToggleMute => match toggle_mute() {
-                Some((_, true)) => println!("按键[{}] → 已静音", btn_name(code)),
-                Some((pct, false)) => println!("按键[{}] → 取消静音（{pct}%）", btn_name(code)),
-                None => println!("按键[{}] → 静音切换失败", btn_name(code)),
-            },
+        } else {
+            false
+        }
+    }
+
+    fn kill_overlay_if_stuck(&mut self) {
+        if !self.overlay_active() {
+            return;
+        }
+        let (_, started) = self.overlay.as_ref().unwrap();
+        if started.elapsed().as_secs_f64() > OVERLAY_HARD_SECONDS {
+            println!("看门狗：覆盖层存活超时，强制终止");
+            if let Some((mut child, _)) = self.overlay.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn terminate_overlay(&mut self) {
+        if let Some((mut child, _)) = self.overlay.take() {
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+            match child.wait_timeout_ms(2000) {
+                true => {}
+                false => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+
+    fn spawn_overlay(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mouse-sidekey-rust"));
+        let mut cmd = Command::new(exe);
+        cmd.arg("overlay").stdin(Stdio::null());
+        if let Some((x, y)) = pointer_pos() {
+            cmd.args(["--origin-x", &x.to_string(), "--origin-y", &y.to_string()]);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                println!("音量模式：覆盖层已启动 pid={}", child.id());
+                self.overlay = Some((child, Instant::now()));
+            }
+            Err(e) => eprintln!("音量模式：启动覆盖层失败：{e}"),
+        }
+    }
+
+    fn on_button(&mut self, code: u16) {
+        let Some(action) = button_action(code) else { return };
+        if self.overlay_active() {
+            println!("按键[{}] → 音量覆盖层活跃中，忽略", btn_name(code));
+            return;
+        }
+        match action {
+            Action::Menu => on_menu_button(code, "桌面", &mut self.cache),
+            Action::Volume => self.spawn_overlay(),
         }
     }
 
@@ -1191,10 +1147,32 @@ impl Daemon {
             run_overlay(false, 0.0, Some((0.0, 0.0)), Some(&mut *self));
             sleep_unless_stop(1000);
         }
+        self.terminate_overlay();
         println!("监听已停止");
     }
 }
 
+trait ChildWaitTimeout {
+    fn wait_timeout_ms(&mut self, ms: u64) -> bool;
+}
+
+impl ChildWaitTimeout for Child {
+    fn wait_timeout_ms(&mut self, ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            match self.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+}
 
 // ── 自检 ──────────────────────────────────────────────────────────────────
 
@@ -1264,8 +1242,8 @@ fn run_selftest(volume_roundtrip: bool) -> i32 {
     );
     check(
         "sidekey-mapping",
-        (PLAYPAUSE_BTN, MENU_BTN) == (275, 276),
-        format!("playpause={PLAYPAUSE_BTN} menu={MENU_BTN}"),
+        (VOLUME_BTN, MENU_BTN) == (275, 276),
+        format!("volume={VOLUME_BTN} menu={MENU_BTN}"),
         &mut failures,
     );
     for (name, path) in [
@@ -1380,9 +1358,22 @@ fn main() {
         "listen" => {
             install_signal_handlers();
             let mut daemon = Daemon {
+                overlay: None,
                 cache: None,
             };
             daemon.run();
+        }
+        "overlay" => {
+            let mut origin = None;
+            let get_arg = |flag: &str| -> Option<f64> {
+                argv.windows(2)
+                    .find(|w| w[0] == flag)
+                    .and_then(|w| w[1].parse().ok())
+            };
+            if let (Some(x), Some(y)) = (get_arg("--origin-x"), get_arg("--origin-y")) {
+                origin = Some((x, y));
+            }
+            std::process::exit(run_overlay(false, OVERLAY_MAX_SECONDS, origin, None));
         }
         "overlay-test" => {
             let mut seconds = 10.0;
@@ -1445,25 +1436,16 @@ mod tests {
 
     #[test]
     fn button_actions() {
-        assert_eq!(button_action(274), Some(Action::ToggleMute));
-        assert_eq!(button_action(275), Some(Action::PlayPause));
+        assert_eq!(button_action(274), Some(Action::Menu));
         assert_eq!(button_action(276), Some(Action::Menu));
+        assert_eq!(button_action(275), Some(Action::Volume));
         assert_eq!(button_action(272), None);
         assert_eq!(button_action(273), None);
     }
 
     #[test]
-    fn parse_wpctl_volume_variants() {
-        assert_eq!(parse_wpctl_volume("Volume: 0.12\n"), Some((12, false)));
-        assert_eq!(parse_wpctl_volume("Volume: 0.12 [MUTED]\n"), Some((12, true)));
-        assert_eq!(parse_wpctl_volume("Volume: 1.00\n"), Some((100, false)));
-        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0, true)));
-        assert_eq!(parse_wpctl_volume("garbage\n"), None);
-    }
-
-    #[test]
     fn sidekey_mapping_is_swapped() {
-        assert_eq!(PLAYPAUSE_BTN, 275);
+        assert_eq!(VOLUME_BTN, 275);
         assert_eq!(MENU_BTN, 276);
     }
 

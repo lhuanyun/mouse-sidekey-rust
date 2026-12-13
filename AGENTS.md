@@ -30,11 +30,9 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 ## 功能映射
 
-- 桌面 **中键 (274)**：静音 / 取消静音（KDE OSD 提示）
-- 桌面 **X1 后退键 (275)**：播放 / 暂停（MPRIS，优先正在播放的播放器，其次暂停中的）
-- 桌面 **X2 前进键 (276)**：唤出 radial-menu 并归中
-- 桌面 **滚轮**：直接调音量（每格 ±5%，带 OSD，不需要先按侧键）
-- 应用窗口内：以上全部保持原生行为
+- 桌面 **中键 (274) / X2 前进键 (276)**：唤出 radial-menu 并归中
+- 桌面 **X1 后退键 (275)**：音量模式
+- 应用窗口内：保持原生行为
 
 ## 不可破坏的约束
 
@@ -47,8 +45,7 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；
    无离散时用 `axis` 兜底，`AXIS_PER_NOTCH = 15.0`（实测原始 axis 每格 15.0）。方向：>0 为向下滚（音量 −）。
 6. **音量会话**：`VolumeSession` 缓存当前值、100ms 合并刷写、退出时 flush、钳制 0–100；
-   桌面滚轮直接调音量（每格 `VOLUME_STEP = 5`），不再需要音量覆盖层；
-   `wpctl` 数值一律按有符号解析（历史无符号 bug 导致音量冲爆）。
+   evdev 数值一律按有符号解析（历史无符号 bug 导致音量冲爆）。
 7. **子进程不继承代理**：`mouse-sidekey.sh` 启动前 `unset http_proxy/...`，
    `spawn_detached()` 对子进程 `env_remove` 全部代理变量（`PROXY_VARS`）。
    会话代理（`127.0.0.1:1081`）会让 radial-menu / command_board 里的局部网请求
