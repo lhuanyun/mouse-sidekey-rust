@@ -2,10 +2,10 @@
 //!
 //! 目标（CX METAWAY M5）：
 //!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
-//!   * 滚轮上滚：桌面时进入音量模式——透明覆盖层接管滚轮调音量（弹 OSD），
-//!     移动约 10px、按任意键、或 3 秒无操作即退出。
-//!   * 滚轮下滚：桌面时唤出 radial-menu 并把指针归中。滚轮不产生点击，
-//!     不触发 KWin 的 ClickToFocus，因此不会切走焦点。
+//!   * 滚轮上滚（同方向累计 2 格）：桌面时进入音量模式——透明覆盖层接管滚轮
+//!     调音量（弹 OSD），移动约 10px、按任意键、或 3 秒无操作即退出。
+//!   * 滚轮下滚（同方向累计 2 格）：桌面时唤出 radial-menu 并把指针归中。滚轮
+//!     不产生点击，不触发 KWin 的 ClickToFocus，因此不会切走焦点。
 //!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
 //!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
 //!   * 滚轮中键 BTN_MIDDLE(274)：不接管，保持 KDE 桌面默认行为。
@@ -74,6 +74,10 @@ const PLAYPAUSE_BTN: u16 = BTN_FORWARD;
 const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
 /// 滚轮上滚触发 radial-menu 后的冷却时间，避免连续滚动重复拉起菜单。
 const MENU_COOLDOWN: f64 = 1.5;
+/// 滚轮触发阈值：同方向累计格数达到此值才触发，避免误触。
+const WHEEL_TRIGGER_STEPS: i32 = 2;
+/// 滚轮累计的时间窗口（秒）：超过此时长没新滚轮就重置累计。
+const WHEEL_ACC_WINDOW: f64 = 0.6;
 /// REL_WHEEL 的事件码（evdev）。
 const REL_WHEEL: u16 = 8;
 
@@ -132,6 +136,26 @@ fn is_vertical(axis: WEnum<wl_pointer::Axis>) -> bool {
 
 fn moved_beyond(origin: (f64, f64), current: (f64, f64), threshold: f64) -> bool {
     (current.0 - origin.0).hypot(current.1 - origin.1) > threshold
+}
+
+/// 滚轮累计判定：同方向累计到 threshold 格才返回方向，否则返回 None。
+/// 方向反转会重置累计；触发后累计清零。
+fn wheel_should_fire(acc: &mut i32, dir: i32, threshold: i32) -> Option<i32> {
+    let step = dir.signum();
+    if step == 0 {
+        return None;
+    }
+    if (*acc > 0 && step < 0) || (*acc < 0 && step > 0) {
+        *acc = 0;
+    }
+    *acc += step;
+    if acc.abs() >= threshold {
+        let fired = acc.signum();
+        *acc = 0;
+        Some(fired)
+    } else {
+        None
+    }
 }
 
 /// 把一帧 wl_pointer 滚轮事件折算成音量格数：+1 加一格，-1 减一格。
@@ -1282,6 +1306,9 @@ struct Daemon {
     last_poll: Instant,
     /// 上次由滚轮上滚唤起 radial-menu 的时间（冷却用）。
     last_menu: Option<Instant>,
+    /// 滚轮累计格数（带符号）与上次滚轮时间，用于 2 格阈值判定。
+    wheel_acc: i32,
+    last_wheel: Option<Instant>,
 }
 
 impl Daemon {
@@ -1395,13 +1422,25 @@ impl Daemon {
         }
     }
 
-    /// 滚轮：上滚唤起 radial-menu，下滚进入音量模式。
+    /// 滚轮：上滚进入音量模式，下滚唤起 radial-menu。
+    /// 需同方向累计 WHEEL_TRIGGER_STEPS 格才触发，避免误触；
     /// 滚轮不产生点击，不触发 KWin ClickToFocus，焦点不会被切走。
     fn on_wheel(&mut self, dir: i32) {
         // 音量模式中：由覆盖层自己接管滚轮。
         if self.overlay_active() {
             return;
         }
+        // 时间窗口外重置累计，避免零散滚动攒够阈值。
+        let now = Instant::now();
+        if let Some(t) = self.last_wheel {
+            if now.duration_since(t).as_secs_f64() > WHEEL_ACC_WINDOW {
+                self.wheel_acc = 0;
+            }
+        }
+        self.last_wheel = Some(now);
+        let Some(fired) = wheel_should_fire(&mut self.wheel_acc, dir, WHEEL_TRIGGER_STEPS) else {
+            return;
+        };
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if !desktop {
             return;
@@ -1409,11 +1448,11 @@ impl Daemon {
         if let Some(id) = win_id {
             self.desktop_window_id = Some(id);
         }
-        if dir < 0 {
+        if fired < 0 {
             // 上滚 → 音量模式
             self.spawn_overlay();
             self.restore_focus();
-        } else if dir > 0 {
+        } else {
             // 下滚 → radial-menu
             if let Some(t) = self.last_menu {
                 if t.elapsed().as_secs_f64() < MENU_COOLDOWN {
@@ -1688,6 +1727,8 @@ fn main() {
                 prev_active: None,
                 last_poll: Instant::now() - Duration::from_secs(1),
                 last_menu: None,
+                wheel_acc: 0,
+                last_wheel: None,
             };
             daemon.run(rx);
         }
@@ -1780,6 +1821,24 @@ mod tests {
         );
         assert_eq!(choose_restore_target("desktop-id", Some("desktop-id"), &None), None);
         assert_eq!(choose_restore_target("", Some("desktop-id"), &prev), None);
+    }
+
+    #[test]
+    fn wheel_requires_two_steps() {
+        let mut acc = 0;
+        // 单格不触发
+        assert_eq!(wheel_should_fire(&mut acc, 1, 2), None);
+        // 同方向第二格才触发，并清零
+        assert_eq!(wheel_should_fire(&mut acc, 1, 2), Some(1));
+        assert_eq!(acc, 0);
+        // 方向反转重置累计
+        let mut acc = 0;
+        assert_eq!(wheel_should_fire(&mut acc, 1, 2), None);
+        assert_eq!(wheel_should_fire(&mut acc, -1, 2), None);
+        assert_eq!(wheel_should_fire(&mut acc, -1, 2), Some(-1));
+        // 0 值忽略
+        let mut acc = 0;
+        assert_eq!(wheel_should_fire(&mut acc, 0, 2), None);
     }
 
     #[test]

@@ -33,14 +33,16 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 - **滚轮上滚**：指针在**桌面**时进音量模式（覆盖层接管滚轮调音量 + OSD）
 - **滚轮下滚**：指针在**桌面**时唤出 radial-menu 并归中。滚轮不产生点击，不触发
   KWin 的 ClickToFocus，因此不会切走焦点（这是它比侧键触发更好的原因）。
+- **防误触**：滚轮需**同方向累计 2 格**才触发（`WHEEL_TRIGGER_STEPS = 2`），
+  累计窗口 `WHEEL_ACC_WINDOW = 0.6s`，超时或方向反转即重置。
 - **X1 后退键 (275)**：指针在**桌面**时静音/取消静音（`wpctl` + OSD）
 - **X2 前进键 (276)**：指针在**桌面**时播放/暂停（MPRIS，优先 Playing 的播放器）
 - **滚轮中键 (274)**：不接管，保持 KDE 桌面默认行为
 - 指针在应用窗口内：全部忽略，保持原生行为
 
 常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`，
-有单测锁定（`button_actions`、`parse_wpctl_volume_variants`）。
-滚轮上滚唤起菜单后 `MENU_COOLDOWN = 1.5s` 内不再重复拉起。
+有单测锁定（`button_actions`、`parse_wpctl_volume_variants`、`wheel_requires_two_steps`）。
+滚轮下滚唤起菜单后 `MENU_COOLDOWN = 1.5s` 内不再重复拉起。
 
 ## 不可破坏的约束
 
