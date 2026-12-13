@@ -30,27 +30,29 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 ## 功能映射（勿改回去）
 
-- **滚轮上滚**：指针在**桌面**时进音量模式（覆盖层接管滚轮调音量 + OSD）
-- **滚轮下滚**：指针在**桌面**时唤出 radial-menu 并归中。滚轮不产生点击，不触发
-  KWin 的 ClickToFocus，因此不会切走焦点（这是它比侧键触发更好的原因）。
-- **防误触**：滚轮需**同方向累计 2 格**才触发（`WHEEL_TRIGGER_STEPS = 2`），
-  累计窗口 `WHEEL_ACC_WINDOW = 0.6s`，超时或方向反转即重置。
+- **滚轮下滚**：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+W**（不切焦点）
+- **滚轮上滚**：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+T**（不切焦点）
+  典型用途：指针放桌面上遥控浏览器标签页（下滚关标签、上滚开标签）。
+- **防误触**：`WHEEL_TRIGGER_STEPS = 1`（每格触发），累计窗口 `WHEEL_ACC_WINDOW = 0.6s`；
+  想改回多格触发只需调这个常量。
+- **手动子命令**：`mouse-sidekey-rust volume` 进音量模式、`menu` 唤出 radial-menu
+  （滚轮不再触发它们，留给外部快捷键绑定用）。
 - **X1 后退键 (275)**：指针在**桌面**时静音/取消静音（`wpctl` + OSD）
 - **X2 前进键 (276)**：指针在**桌面**时播放/暂停（MPRIS，优先 Playing 的播放器）
 - **滚轮中键 (274)**：不接管，保持 KDE 桌面默认行为
 - 指针在应用窗口内：全部忽略，保持原生行为
 
-常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`，
-有单测锁定（`button_actions`、`parse_wpctl_volume_variants`、`wheel_requires_two_steps`）。
-滚轮下滚唤起菜单后 `MENU_COOLDOWN = 1.5s` 内不再重复拉起。
+常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`、
+`KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`，有单测锁定
+（`button_actions`、`parse_wpctl_volume_variants`、`wheel_requires_two_steps`）。
 
 ## 不可破坏的约束
 
 1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
 2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
-3. **ClickToFocus 焦点恢复（兜底）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
-   现在菜单和音量都由**滚轮**触发，滚轮不产生点击，实测零焦点事件；`restore_focus()`
-   仍保留作兜底（当前焦点不是桌面时它什么也不做）。若以后改回按键触发，必须保留这一步。
+3. **ClickToFocus 焦点恢复（备用）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
+   滚轮和侧键都不产生点击，实测零焦点事件；`restore_focus()` 保留作备用（当前无调用点）。
+   若以后改回按键触发菜单/覆盖层，必须重新接上。
 4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）是菜单归中依赖的 socket 来源，
    用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
 5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；

@@ -22,27 +22,26 @@
 
 | 键位 | 代码 | 桌面时 | 应用窗口内 |
 | --- | --- | --- | --- |
-| 滚轮上滚 | `REL_WHEEL -1` | 音量模式（覆盖层接管滚轮调音量，弹 OSD） | 原生滚动 |
-| 滚轮下滚 | `REL_WHEEL +1` | 唤出 `radial-menu` 并归中（不切焦点） | 原生滚动 |
+| 滚轮上滚 | `REL_WHEEL -1` | 向当前焦点窗口发 **Ctrl+T**（不切焦点） | 原生滚动 |
+| 滚轮下滚 | `REL_WHEEL +1` | 向当前焦点窗口发 **Ctrl+W**（不切焦点） | 原生滚动 |
 | 后退 X1 | 275 | 静音 / 取消静音（`wpctl` + OSD） | 原生后退 |
 | 前进 X2 | 276 | 播放 / 暂停（MPRIS，优先 Playing） | 原生前进 |
 | 滚轮中键 | 274 | 不接管，KDE 默认 | KDE 默认 |
 
 全部动作都只在指针位于 KDE 桌面时接管（入口统一桌面门控）。
 
-滚轮需**同方向累计 2 格**才触发（`WHEEL_TRIGGER_STEPS = 2`，窗口 0.6s），
-单格滚动不触发，方向反转或超时即重置累计。
+滚轮每格触发（`WHEEL_TRIGGER_STEPS = 1`，窗口 0.6s），方向反转即重置累计。
+按键直接发给当前焦点窗口，**不切换焦点**；指针可以一直放在桌面上。
+
+手动子命令（供外部快捷键绑定）：`mouse-sidekey-rust volume` 进音量模式、
+`mouse-sidekey-rust menu` 唤出 radial-menu。
 
 ## 不抢焦点（硬性要求）
 
 - 音量覆盖层是 `zwlr_layer_surface`，且显式设置
   `keyboard_interactivity = None` —— 合成器永不把键盘焦点给它。
 - 程序从不绑定 `wl_keyboard`，不使用 xdg activation，不请求任何焦点。
-- 滚轮触发不切焦点：滚轮不产生点击，不触发 KWin 的 ClickToFocus，实测菜单弹出时
-  `windowActivated` 零事件。
-- 桌面点击聚焦恢复（兜底）：若触发路径含点击（如以后改回按键），KWin 会把焦点切到
-  桌面窗口；daemon 每 250ms 记录非桌面活跃窗口，触发后用 `kdotool windowactivate`
-  还回。滚轮路径下它通常什么都不做。
+- 滚轮和侧键都不产生点击，不触发 KWin 的 ClickToFocus，实测 `windowActivated` 零事件。
 - 启动 radial-menu 只是拉起外部进程，不向其索要焦点。
 - 测试脚本用 `kdotool getactivewindow` 在覆盖层出现前后对比焦点 id 并断言不变。
 

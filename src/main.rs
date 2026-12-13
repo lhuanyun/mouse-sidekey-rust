@@ -2,10 +2,9 @@
 //!
 //! 目标（CX METAWAY M5）：
 //!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
-//!   * 滚轮上滚（同方向累计 2 格）：桌面时进入音量模式——透明覆盖层接管滚轮
-//!     调音量（弹 OSD），移动约 10px、按任意键、或 3 秒无操作即退出。
-//!   * 滚轮下滚（同方向累计 2 格）：桌面时唤出 radial-menu 并把指针归中。滚轮
-//!     不产生点击，不触发 KWin 的 ClickToFocus，因此不会切走焦点。
+//!   * 滚轮下滚：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+W**（不切焦点）。
+//!   * 滚轮上滚：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+T**（不切焦点）。
+//!   * 手动子命令：`volume` 进音量模式、`menu` 唤出 radial-menu（供外部快捷键绑定）。
 //!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
 //!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
 //!   * 滚轮中键 BTN_MIDDLE(274)：不接管，保持 KDE 桌面默认行为。
@@ -72,14 +71,17 @@ const MUTE_BTN: u16 = BTN_BACK;
 /// 前进键 → 播放/暂停
 const PLAYPAUSE_BTN: u16 = BTN_FORWARD;
 const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
-/// 滚轮上滚触发 radial-menu 后的冷却时间，避免连续滚动重复拉起菜单。
-const MENU_COOLDOWN: f64 = 1.5;
-/// 滚轮触发阈值：同方向累计格数达到此值才触发，避免误触。
-const WHEEL_TRIGGER_STEPS: i32 = 2;
+/// 滚轮触发阈值：同方向累计格数达到此值才触发。
+const WHEEL_TRIGGER_STEPS: i32 = 1;
 /// 滚轮累计的时间窗口（秒）：超过此时长没新滚轮就重置累计。
 const WHEEL_ACC_WINDOW: f64 = 0.6;
 /// REL_WHEEL 的事件码（evdev）。
 const REL_WHEEL: u16 = 8;
+
+/// Linux input 键码（用于 ydotool key）。
+const KEY_LEFTCTRL: u16 = 29;
+const KEY_W: u16 = 17;
+const KEY_T: u16 = 20;
 
 const VOLUME_STEP: i32 = 5;
 const VOLUME_EXIT_MOVE: f64 = 10.0;
@@ -156,6 +158,18 @@ fn wheel_should_fire(acc: &mut i32, dir: i32, threshold: i32) -> Option<i32> {
     } else {
         None
     }
+}
+
+/// 用 ydotool 向当前焦点窗口发送 Ctrl+<key>，不改变焦点。
+fn send_ctrl_key(key: u16) -> bool {
+    run_ok(&[
+        YDOTOOL,
+        "key",
+        &format!("{KEY_LEFTCTRL}:1"),
+        &format!("{key}:1"),
+        &format!("{key}:0"),
+        &format!("{KEY_LEFTCTRL}:0"),
+    ])
 }
 
 /// 把一帧 wl_pointer 滚轮事件折算成音量格数：+1 加一格，-1 减一格。
@@ -1304,9 +1318,7 @@ struct Daemon {
     desktop_window_id: Option<String>,
     prev_active: Option<String>,
     last_poll: Instant,
-    /// 上次由滚轮上滚唤起 radial-menu 的时间（冷却用）。
-    last_menu: Option<Instant>,
-    /// 滚轮累计格数（带符号）与上次滚轮时间，用于 2 格阈值判定。
+    /// 滚轮累计格数（带符号）与上次滚轮时间，用于阈值判定。
     wheel_acc: i32,
     last_wheel: Option<Instant>,
 }
@@ -1358,22 +1370,6 @@ impl Daemon {
         }
     }
 
-    fn spawn_overlay(&mut self) {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mouse-sidekey-rust"));
-        let mut cmd = Command::new(exe);
-        cmd.arg("overlay").stdin(Stdio::null());
-        if let Some((x, y)) = pointer_pos() {
-            cmd.args(["--origin-x", &x.to_string(), "--origin-y", &y.to_string()]);
-        }
-        match cmd.spawn() {
-            Ok(child) => {
-                println!("音量模式：覆盖层已启动 pid={}", child.id());
-                self.overlay = Some((child, Instant::now()));
-            }
-            Err(e) => eprintln!("音量模式：启动覆盖层失败：{e}"),
-        }
-    }
-
     /// 周期性记住当前活跃的非桌面窗口（供触发后恢复焦点）。
     /// KWin 默认 ClickToFocus：侧键按在桌面上会把焦点切到桌面窗口，
     /// 因此必须在触发前就记好原焦点，触发后立即还回去。
@@ -1389,6 +1385,8 @@ impl Daemon {
         }
     }
 
+    /// 把焦点还回此前的非桌面窗口（当前不再由滚轮路径调用，保留供以后使用）。
+    #[allow(dead_code)]
     fn restore_focus(&mut self) {
         let current = kdo(&["getactivewindow"]);
         let current = current.trim().to_string();
@@ -1422,13 +1420,15 @@ impl Daemon {
         }
     }
 
-    /// 滚轮：上滚进入音量模式，下滚唤起 radial-menu。
-    /// 需同方向累计 WHEEL_TRIGGER_STEPS 格才触发，避免误触；
-    /// 滚轮不产生点击，不触发 KWin ClickToFocus，焦点不会被切走。
+    /// 滚轮：指针在桌面时，下滚发送 Ctrl+W、上滚发送 Ctrl+T。
+    /// 直接发给当前焦点窗口，**不切换焦点**（焦点在应用上时才有效）。
     fn on_wheel(&mut self, dir: i32) {
-        // 音量模式中：由覆盖层自己接管滚轮。
-        if self.overlay_active() {
+        let (desktop, why, win_id) = is_desktop(&mut self.cache);
+        if !desktop {
             return;
+        }
+        if let Some(id) = win_id {
+            self.desktop_window_id = Some(id);
         }
         // 时间窗口外重置累计，避免零散滚动攒够阈值。
         let now = Instant::now();
@@ -1441,27 +1441,15 @@ impl Daemon {
         let Some(fired) = wheel_should_fire(&mut self.wheel_acc, dir, WHEEL_TRIGGER_STEPS) else {
             return;
         };
-        let (desktop, why, win_id) = is_desktop(&mut self.cache);
-        if !desktop {
-            return;
-        }
-        if let Some(id) = win_id {
-            self.desktop_window_id = Some(id);
-        }
-        if fired < 0 {
-            // 上滚 → 音量模式
-            self.spawn_overlay();
-            self.restore_focus();
+        let (name, key) = if fired > 0 {
+            ("下滚 Ctrl+W", KEY_W)
         } else {
-            // 下滚 → radial-menu
-            if let Some(t) = self.last_menu {
-                if t.elapsed().as_secs_f64() < MENU_COOLDOWN {
-                    return;
-                }
-            }
-            self.last_menu = Some(Instant::now());
-            on_menu_button("滚轮下滚", &why, &mut self.cache);
-            self.restore_focus();
+            ("上滚 Ctrl+T", KEY_T)
+        };
+        if send_ctrl_key(key) {
+            println!("滚轮{name} → 已发送给当前焦点窗口（{why}）");
+        } else {
+            eprintln!("滚轮{name} → ydotool key 失败");
         }
     }
 
@@ -1726,11 +1714,39 @@ fn main() {
                 desktop_window_id: None,
                 prev_active: None,
                 last_poll: Instant::now() - Duration::from_secs(1),
-                last_menu: None,
                 wheel_acc: 0,
                 last_wheel: None,
             };
             daemon.run(rx);
+        }
+        "volume" => {
+            // 手动进入音量模式（供外部快捷键调用，不跟踪子进程）
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mouse-sidekey-rust"));
+            let mut cmd = Command::new(exe);
+            cmd.arg("overlay")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if let Some((x, y)) = pointer_pos() {
+                cmd.args(["--origin-x", &x.to_string(), "--origin-y", &y.to_string()]);
+            }
+            for k in PROXY_VARS {
+                cmd.env_remove(k);
+            }
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    println!("音量模式：覆盖层已启动 pid={}", child.id());
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => eprintln!("音量模式：启动覆盖层失败：{e}"),
+            }
+        }
+        "menu" => {
+            // 手动唤出 radial-menu（供外部快捷键调用）
+            let mut cache = None;
+            on_menu_button("命令行", "手动触发", &mut cache);
         }
         "overlay" => {
             let mut origin = None;
@@ -1771,7 +1787,7 @@ fn main() {
                 }
             }
         }
-        "volume" => {
+        "volume-show" => {
             let v = volume_percent();
             println!("当前音量 {}%", v.map(|x| x.to_string()).unwrap_or_else(|| "-".into()));
             if let Some(v) = v {
@@ -1781,7 +1797,7 @@ fn main() {
         "selftest" => std::process::exit(run_selftest(false)),
         "selftest-volume" => std::process::exit(run_selftest(true)),
         _ => {
-            println!("未知模式：{mode}（可用：listen/check/center/volume/overlay-test/selftest/selftest-volume）");
+            println!("未知模式：{mode}（可用：listen/check/center/menu/volume/volume-show/overlay/overlay-test/selftest/selftest-volume）");
         }
     }
 }
