@@ -2,7 +2,9 @@
 //!
 //! 目标（CX METAWAY M5）：
 //!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
-//!   * 滚轮手势（指针在桌面时，0.8s 内）：先下后上 → **Ctrl+W**；先上后下 → **Ctrl+T**。
+//!   * 滚轮两格组合（指针在桌面时，相邻两格间隔 ≤ 0.8s）：
+//!       上上 → 音量模式；下下 → radial-menu；
+//!       下上 → **Ctrl+W**；上下 → **Ctrl+T**（发给当前焦点窗口，不切焦点）。
 //!   * 手动子命令：`volume` 进音量模式、`menu` 唤出 radial-menu（供外部快捷键绑定）。
 //!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
 //!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
@@ -137,14 +139,37 @@ fn moved_beyond(origin: (f64, f64), current: (f64, f64), threshold: f64) -> bool
     (current.0 - origin.0).hypot(current.1 - origin.1) > threshold
 }
 
-/// 手势判定：上一格与当前格方向相反且间隔在 window 内才算组合手势。
-/// 返回第一格的方向（<0 先上、>0 先下），供调用方决定发哪个组合键。
-fn gesture_first_dir(prev: Option<i32>, cur: i32, elapsed: f64, window: f64) -> Option<i32> {
+/// 两格滚轮组合对应的动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WheelAction {
+    /// 同向上两格：进音量模式
+    Volume,
+    /// 同向下两格：唤出 radial-menu
+    Menu,
+    /// 先下后上：发 Ctrl+W
+    CtrlW,
+    /// 先上后下：发 Ctrl+T
+    CtrlT,
+}
+
+/// 两格滚轮判定：相邻两格间隔在 window 内才成组。
+/// 同向 → Volume/Menu；反向 → CtrlW/CtrlT。
+fn wheel_pair_action(prev: Option<i32>, cur: i32, elapsed: f64, window: f64) -> Option<WheelAction> {
     let prev = prev?;
-    if cur == 0 || prev == 0 || prev == cur {
+    if cur == 0 || prev == 0 || elapsed > window {
         return None;
     }
-    (elapsed <= window).then_some(prev)
+    Some(if prev == cur {
+        if cur < 0 {
+            WheelAction::Volume
+        } else {
+            WheelAction::Menu
+        }
+    } else if prev < 0 {
+        WheelAction::CtrlT
+    } else {
+        WheelAction::CtrlW
+    })
 }
 
 /// 用 ydotool 向当前焦点窗口发送 Ctrl+<key>，不改变焦点。
@@ -1371,8 +1396,23 @@ impl Daemon {
         }
     }
 
-    /// 把焦点还回此前的非桌面窗口（当前不再由滚轮路径调用，保留供以后使用）。
-    #[allow(dead_code)]
+    fn spawn_overlay(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mouse-sidekey-rust"));
+        let mut cmd = Command::new(exe);
+        cmd.arg("overlay").stdin(Stdio::null());
+        if let Some((x, y)) = pointer_pos() {
+            cmd.args(["--origin-x", &x.to_string(), "--origin-y", &y.to_string()]);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                println!("音量模式：覆盖层已启动 pid={}", child.id());
+                self.overlay = Some((child, Instant::now()));
+            }
+            Err(e) => eprintln!("音量模式：启动覆盖层失败：{e}"),
+        }
+    }
+
+    /// 把焦点还回此前的非桌面窗口（菜单触发后用）。
     fn restore_focus(&mut self) {
         let current = kdo(&["getactivewindow"]);
         let current = current.trim().to_string();
@@ -1410,7 +1450,15 @@ impl Daemon {
     ///   先下滚一格再上滚一格（0.8s 内）→ 发送 Ctrl+W
     ///   先上滚一格再下滚一格（0.8s 内）→ 发送 Ctrl+T
     /// 单格或同方向连续滚动不触发。按键直接发给当前焦点窗口，不切换焦点。
+    /// 滚轮两格组合（指针在桌面时，相邻两格间隔 ≤ 0.8s）：
+    ///   上上 → 进音量模式；下下 → 唤出 radial-menu
+    ///   下上 → 发送 Ctrl+W；上下 → 发送 Ctrl+T（直接给当前焦点窗口，不切焦点）
+    /// 单格、超时、三格以上都不触发。
     fn on_wheel(&mut self, dir: i32) {
+        // 音量模式中由覆盖层自己接管滚轮。
+        if self.overlay_active() {
+            return;
+        }
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if !desktop {
             return;
@@ -1428,21 +1476,33 @@ impl Daemon {
         let elapsed = prev
             .map(|(_, t)| now.duration_since(t).as_secs_f64())
             .unwrap_or(f64::MAX);
-        // 先记录本格，构成手势时再清空，避免连锁触发。
+        // 先记录本格，成组时再清空，避免连锁触发。
         self.last_dir = Some((step, now));
-        let Some(first) = gesture_first_dir(prev_dir, step, elapsed, GESTURE_WINDOW) else {
+        let Some(action) = wheel_pair_action(prev_dir, step, elapsed, GESTURE_WINDOW) else {
             return;
         };
         self.last_dir = None;
-        let (name, key) = if first < 0 {
-            ("上→下 Ctrl+T", KEY_T)
-        } else {
-            ("下→上 Ctrl+W", KEY_W)
-        };
-        if send_ctrl_key(key) {
-            println!("滚轮手势 {name} → 已发送给当前焦点窗口（{why}）");
-        } else {
-            eprintln!("滚轮手势 {name} → ydotool key 失败");
+        match action {
+            WheelAction::Volume => {
+                println!("滚轮 上上 → 进入音量模式（{why}）");
+                self.spawn_overlay();
+            }
+            WheelAction::Menu => {
+                on_menu_button("滚轮 下下", &why, &mut self.cache);
+                self.restore_focus();
+            }
+            WheelAction::CtrlW | WheelAction::CtrlT => {
+                let (name, key) = if action == WheelAction::CtrlW {
+                    ("下→上 Ctrl+W", KEY_W)
+                } else {
+                    ("上→下 Ctrl+T", KEY_T)
+                };
+                if send_ctrl_key(key) {
+                    println!("滚轮 {name} → 已发送给当前焦点窗口（{why}）");
+                } else {
+                    eprintln!("滚轮 {name} → ydotool key 失败");
+                }
+            }
         }
     }
 
@@ -1832,19 +1892,21 @@ mod tests {
     }
 
     #[test]
-    fn gesture_requires_reversal() {
-        // 单格（无上一格）不触发
-        assert_eq!(gesture_first_dir(None, -1, 0.1, 0.8), None);
-        // 同方向不触发
-        assert_eq!(gesture_first_dir(Some(-1), -1, 0.1, 0.8), None);
+    fn wheel_pair_actions() {
+        // 单格不触发
+        assert_eq!(wheel_pair_action(None, -1, 0.1, 0.8), None);
         // 超时不触发
-        assert_eq!(gesture_first_dir(Some(-1), 1, 1.0, 0.8), None);
-        // 先上后下 → 返回 -1（调用方发 Ctrl+T）
-        assert_eq!(gesture_first_dir(Some(-1), 1, 0.1, 0.8), Some(-1));
-        // 先下后上 → 返回 1（调用方发 Ctrl+W）
-        assert_eq!(gesture_first_dir(Some(1), -1, 0.1, 0.8), Some(1));
+        assert_eq!(wheel_pair_action(Some(-1), -1, 1.0, 0.8), None);
+        // 同向上两格 → 音量模式
+        assert_eq!(wheel_pair_action(Some(-1), -1, 0.1, 0.8), Some(WheelAction::Volume));
+        // 同向下两格 → radial-menu
+        assert_eq!(wheel_pair_action(Some(1), 1, 0.1, 0.8), Some(WheelAction::Menu));
+        // 先下后上 → Ctrl+W
+        assert_eq!(wheel_pair_action(Some(1), -1, 0.1, 0.8), Some(WheelAction::CtrlW));
+        // 先上后下 → Ctrl+T
+        assert_eq!(wheel_pair_action(Some(-1), 1, 0.1, 0.8), Some(WheelAction::CtrlT));
         // 0 值忽略
-        assert_eq!(gesture_first_dir(Some(1), 0, 0.1, 0.8), None);
+        assert_eq!(wheel_pair_action(Some(1), 0, 0.1, 0.8), None);
     }
 
     #[test]
