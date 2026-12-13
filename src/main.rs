@@ -1,10 +1,14 @@
 //! mouse_sidekey (Rust) —— KDE Plasma 6 + Wayland 下鼠标侧键增强
 //!
 //! 目标（CX METAWAY M5）：
-//!   * 仅当指针位于 KDE 桌面时两个侧键才接管；应用窗口内保持原生行为。
-//!   * 前进键 X2 / BTN_EXTRA(276)：桌面时唤出 radial-menu 并把指针归中。
-//!   * 后退键 X1 / BTN_SIDE(275)：桌面时进入音量模式——透明覆盖层接管滚轮
-//!     调音量（弹 OSD），移动约 10px、按任意键、或 3 秒无操作即退出。
+//!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
+//!   * 滚轮上滚：桌面时唤出 radial-menu 并把指针归中。滚轮不产生点击，
+//!     不触发 KWin 的 ClickToFocus，因此不会切走焦点。
+//!   * 滚轮下滚：桌面时进入音量模式——透明覆盖层接管滚轮调音量（弹 OSD），
+//!     移动约 10px、按任意键、或 3 秒无操作即退出。
+//!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
+//!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
+//!   * 滚轮中键 BTN_MIDDLE(274)：不接管，保持 KDE 桌面默认行为。
 //!
 //! 设计约束：
 //!   1. 不 grab：只被动读 /dev/input，从不调用 EVIOCGRAB；不用 uinput。
@@ -63,9 +67,15 @@ const DEV_NAME: &str = "CX METAWAY M5 Mouse";
 
 const BTN_BACK: u16 = 275; // X1 后退键 BTN_SIDE
 const BTN_FORWARD: u16 = 276; // X2 前进键 BTN_EXTRA
-const MENU_BTN: u16 = BTN_FORWARD;
-const VOLUME_BTN: u16 = BTN_BACK;
+/// 后退键 → 静音切换
+const MUTE_BTN: u16 = BTN_BACK;
+/// 前进键 → 播放/暂停
+const PLAYPAUSE_BTN: u16 = BTN_FORWARD;
 const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
+/// 滚轮上滚触发 radial-menu 后的冷却时间，避免连续滚动重复拉起菜单。
+const MENU_COOLDOWN: f64 = 1.5;
+/// REL_WHEEL 的事件码（evdev）。
+const REL_WHEEL: u16 = 8;
 
 const VOLUME_STEP: i32 = 5;
 const VOLUME_EXIT_MOVE: f64 = 10.0;
@@ -219,8 +229,9 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn volume_percent() -> Option<i32> {
-    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
+/// 解析 `wpctl get-volume` 输出，返回 (百分比, 是否静音)。
+/// 形如 `Volume: 0.12 [MUTED]`。
+fn parse_wpctl_volume(raw: &str) -> Option<(i32, bool)> {
     let idx = raw.find("Volume:")?;
     let rest = &raw[idx + "Volume:".len()..];
     let num: String = rest
@@ -230,7 +241,110 @@ fn volume_percent() -> Option<i32> {
         .collect();
     let v: f64 = num.parse().ok()?;
     let pct = (v * 100.0).round() as i32;
-    (0..=1000).contains(&pct).then_some(pct)
+    (0..=1000).contains(&pct).then_some((pct, rest.contains("[MUTED]")))
+}
+
+fn volume_percent() -> Option<i32> {
+    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
+    parse_wpctl_volume(&raw).map(|(pct, _)| pct)
+}
+
+fn show_text_osd(icon: &str, text: &str) {
+    let mut cmd = Command::new(QDBUS);
+    cmd.args([
+        "org.kde.plasmashell",
+        "/org/kde/osdService",
+        "org.kde.osdService.showText",
+        icon,
+        text,
+    ]);
+    spawn_detached(cmd);
+}
+
+/// 静音/取消静音，并在 OSD 上给出反馈。
+fn toggle_mute() {
+    if !run_ok(&[WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
+        eprintln!("按键[静音] → wpctl set-mute 失败");
+        return;
+    }
+    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
+    match parse_wpctl_volume(&raw) {
+        Some((pct, true)) => {
+            show_text_osd("audio-volume-muted", "已静音");
+            println!("按键[静音] → 已静音（{pct}%）");
+        }
+        Some((pct, false)) => {
+            show_volume_osd(pct);
+            println!("按键[静音] → 取消静音（{pct}%）");
+        }
+        None => eprintln!("按键[静音] → 读取音量失败"),
+    }
+}
+
+// ── MPRIS 播放控制 ────────────────────────────────────────────────────────
+
+fn mpris_players() -> Vec<String> {
+    let out = run_output(
+        &[
+            QDBUS,
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.ListNames",
+        ],
+        3000,
+    );
+    out.lines()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| s.starts_with("org.mpris.MediaPlayer2.") && !s.contains("playerctld"))
+        .collect()
+}
+
+fn mpris_status(service: &str) -> Option<String> {
+    let out = run_output(
+        &[
+            QDBUS,
+            service,
+            "/org/mpris/MediaPlayer2",
+            "org.freedesktop.DBus.Properties.Get",
+            "org.mpris.MediaPlayer2.Player",
+            "PlaybackStatus",
+        ],
+        3000,
+    );
+    let s = out.trim().trim_matches('"').to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+/// 播放/暂停：优先正在播放的播放器，其次已暂停的，都没有就取第一个。
+fn play_pause() {
+    let players = mpris_players();
+    if players.is_empty() {
+        println!("按键[暂停] → 没有可用的 MPRIS 播放器");
+        return;
+    }
+    let mut target = players
+        .iter()
+        .find(|p| mpris_status(p).as_deref() == Some("Playing"))
+        .cloned();
+    if target.is_none() {
+        target = players
+            .iter()
+            .find(|p| mpris_status(p).as_deref() == Some("Paused"))
+            .cloned();
+    }
+    let Some(service) = target.or_else(|| players.first().cloned()) else {
+        return;
+    };
+    if run_ok(&[
+        QDBUS,
+        &service,
+        "/org/mpris/MediaPlayer2",
+        "org.mpris.MediaPlayer2.Player.PlayPause",
+    ]) {
+        println!("按键[暂停] → {service}");
+    } else {
+        eprintln!("按键[暂停] → 调用 {service} 失败");
+    }
 }
 
 fn show_volume_osd(percent: i32) {
@@ -516,7 +630,7 @@ fn launch_menu() -> bool {
     true
 }
 
-fn on_menu_button(code: u16, why: &str, cache: &mut Option<ScreenCache>) {
+fn on_menu_button(source: &str, why: &str, cache: &mut Option<ScreenCache>) {
     let pos = pointer_pos();
     let center = pos.map(|(x, y)| menu_center_calc(x, y, &screen_rects(cache), EDGE_MARGIN));
     if !launch_menu() {
@@ -531,10 +645,7 @@ fn on_menu_button(code: u16, why: &str, cache: &mut Option<ScreenCache>) {
         }
         where_txt = format!("，指针归中 ({cx:.0},{cy:.0})");
     }
-    println!(
-        "侧键[{}] → 唤起 radial-menu（{why}）{where_txt}{note}",
-        btn_name(code)
-    );
+    println!("{source} → 唤起 radial-menu（{why}）{where_txt}{note}");
 }
 
 // ── 音量覆盖层（wl_pointer + layer-shell，不抢键盘焦点）──────────────────
@@ -1104,8 +1215,17 @@ fn sleep_unless_stop(ms: u64) {
     }
 }
 
-/// 读取线程：只把按键事件发给主线程（移动/滚轮在此过滤掉）。
-fn spawn_reader(tx: Sender<(u16, i32)>) {
+/// 读取线程送给主线程的输入事件。
+#[derive(Debug, Clone, Copy)]
+enum Input {
+    /// 按键： (事件码, 值)
+    Key(u16, i32),
+    /// 滚轮： >0 下滚，<0 上滚
+    Wheel(i32),
+}
+
+/// 读取线程：只把按键与滚轮事件发给主线程（移动在此过滤掉）。
+fn spawn_reader(tx: Sender<Input>) {
     thread::spawn(move || {
         while !STOP.load(Ordering::SeqCst) {
             let Some(path) = find_device() else {
@@ -1129,10 +1249,18 @@ fn spawn_reader(tx: Sender<(u16, i32)>) {
                 match dev.fetch_events() {
                     Ok(events) => {
                         for ev in events {
-                            if ev.event_type() == evdev::EventType::KEY {
-                                if tx.send((ev.code(), ev.value())).is_err() {
-                                    return;
+                            match ev.event_type() {
+                                evdev::EventType::KEY => {
+                                    if tx.send(Input::Key(ev.code(), ev.value())).is_err() {
+                                        return;
+                                    }
                                 }
+                                evdev::EventType::RELATIVE if ev.code() == REL_WHEEL => {
+                                    if tx.send(Input::Wheel(ev.value())).is_err() {
+                                        return;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1152,6 +1280,8 @@ struct Daemon {
     desktop_window_id: Option<String>,
     prev_active: Option<String>,
     last_poll: Instant,
+    /// 上次由滚轮上滚唤起 radial-menu 的时间（冷却用）。
+    last_menu: Option<Instant>,
 }
 
 impl Daemon {
@@ -1247,7 +1377,7 @@ impl Daemon {
     }
 
     fn on_button(&mut self, code: u16) {
-        // 桌面门控：两键都只在桌面接管，非桌面保持原生行为。
+        // 桌面门控：只在桌面接管，非桌面保持原生行为。
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if desktop {
             if let Some(id) = win_id {
@@ -1255,33 +1385,48 @@ impl Daemon {
             }
         }
         if !desktop {
-            println!(
-                "侧键[{}] → 忽略（非桌面：{why}）",
-                btn_name(code)
-            );
+            println!("侧键[{}] → 忽略（非桌面：{why}）", btn_name(code));
             return;
         }
-        if code == MENU_BTN {
-            if self.overlay_active() {
-                println!(
-                    "侧键[{}] → 覆盖层活跃中，忽略（覆盖层将自行退出）",
-                    btn_name(code)
-                );
-                return;
+        match code {
+            MUTE_BTN => toggle_mute(),
+            PLAYPAUSE_BTN => play_pause(),
+            _ => {}
+        }
+    }
+
+    /// 滚轮：上滚唤起 radial-menu，下滚进入音量模式。
+    /// 滚轮不产生点击，不触发 KWin ClickToFocus，焦点不会被切走。
+    fn on_wheel(&mut self, dir: i32) {
+        // 音量模式中：由覆盖层自己接管滚轮。
+        if self.overlay_active() {
+            return;
+        }
+        let (desktop, why, win_id) = is_desktop(&mut self.cache);
+        if !desktop {
+            return;
+        }
+        if let Some(id) = win_id {
+            self.desktop_window_id = Some(id);
+        }
+        if dir < 0 {
+            // 上滚 → radial-menu
+            if let Some(t) = self.last_menu {
+                if t.elapsed().as_secs_f64() < MENU_COOLDOWN {
+                    return;
+                }
             }
-            on_menu_button(code, &why, &mut self.cache);
+            self.last_menu = Some(Instant::now());
+            on_menu_button("滚轮上滚", &why, &mut self.cache);
             self.restore_focus();
-        } else if code == VOLUME_BTN {
-            if self.overlay_active() {
-                println!("侧键[{}] → 覆盖层已在运行，忽略", btn_name(code));
-                return;
-            }
+        } else if dir > 0 {
+            // 下滚 → 音量模式
             self.spawn_overlay();
             self.restore_focus();
         }
     }
 
-    fn run(&mut self, rx: std::sync::mpsc::Receiver<(u16, i32)>) {
+    fn run(&mut self, rx: std::sync::mpsc::Receiver<Input>) {
         while !STOP.load(Ordering::SeqCst) {
             if self.last_poll.elapsed() >= Duration::from_millis(250) {
                 self.poll_active();
@@ -1289,11 +1434,12 @@ impl Daemon {
             self.kill_overlay_if_stuck();
             let _ = self.overlay_active();
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((code, value)) => {
-                    if value == 1 && (code == MENU_BTN || code == VOLUME_BTN) {
+                Ok(Input::Key(code, value)) => {
+                    if value == 1 && (code == MUTE_BTN || code == PLAYPAUSE_BTN) {
                         self.on_button(code);
                     }
                 }
+                Ok(Input::Wheel(dir)) => self.on_wheel(dir),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     eprintln!("读取线程已结束，1 秒后重试");
@@ -1396,9 +1542,9 @@ fn run_selftest(volume_roundtrip: bool) -> i32 {
         &mut failures,
     );
     check(
-        "sidekey-mapping",
-        (VOLUME_BTN, MENU_BTN) == (275, 276),
-        format!("volume={VOLUME_BTN} menu={MENU_BTN}"),
+        "button-mapping",
+        (MUTE_BTN, PLAYPAUSE_BTN) == (275, 276),
+        format!("mute={MUTE_BTN} playpause={PLAYPAUSE_BTN}"),
         &mut failures,
     );
     check(
@@ -1533,7 +1679,7 @@ fn main() {
     match mode {
         "listen" => {
             install_signal_handlers();
-            let (tx, rx) = channel::<(u16, i32)>();
+            let (tx, rx) = channel::<Input>();
             spawn_reader(tx);
             let mut daemon = Daemon {
                 overlay: None,
@@ -1541,6 +1687,7 @@ fn main() {
                 desktop_window_id: None,
                 prev_active: None,
                 last_poll: Instant::now() - Duration::from_secs(1),
+                last_menu: None,
             };
             daemon.run(rx);
         }
@@ -1636,9 +1783,19 @@ mod tests {
     }
 
     #[test]
-    fn sidekey_mapping_is_swapped() {
-        assert_eq!(VOLUME_BTN, 275);
-        assert_eq!(MENU_BTN, 276);
+    fn button_actions() {
+        // 后退键 → 静音切换；前进键 → 播放/暂停
+        assert_eq!(MUTE_BTN, 275);
+        assert_eq!(PLAYPAUSE_BTN, 276);
+    }
+
+    #[test]
+    fn parse_wpctl_volume_variants() {
+        assert_eq!(parse_wpctl_volume("Volume: 0.12\n"), Some((12, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.12 [MUTED]\n"), Some((12, true)));
+        assert_eq!(parse_wpctl_volume("Volume: 1.00\n"), Some((100, false)));
+        assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0, true)));
+        assert_eq!(parse_wpctl_volume("garbage"), None);
     }
 
     #[test]

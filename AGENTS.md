@@ -28,21 +28,27 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 - 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
 - **不要装 systemd 服务**：用户明确要求用脚本运行；`mouse-sidekey*` 的 user unit 已删，不要加回来。
 
-## 功能映射（已对调，勿改回去）
+## 功能映射（勿改回去）
 
-- **X1 后退键 (275)**：指针在**桌面**时进音量模式（滚轮调音量 + OSD）
-- **X2 前进键 (276)**：指针在**桌面**时唤出 radial-menu 并归中
-- 指针在应用窗口内：两键都忽略，保持原生后退/前进
+- **滚轮上滚**：指针在**桌面**时唤出 radial-menu 并归中。滚轮不产生点击，不触发
+  KWin 的 ClickToFocus，因此不会切走焦点（这是它比侧键触发更好的原因）。
+- **滚轮下滚**：指针在**桌面**时进音量模式（覆盖层接管滚轮调音量 + OSD）
+- **X1 后退键 (275)**：指针在**桌面**时静音/取消静音（`wpctl` + OSD）
+- **X2 前进键 (276)**：指针在**桌面**时播放/暂停（MPRIS，优先 Playing 的播放器）
+- **滚轮中键 (274)**：不接管，保持 KDE 桌面默认行为
+- 指针在应用窗口内：全部忽略，保持原生行为
 
-常量在 `src/main.rs`：`MENU_BTN = 276`、`VOLUME_BTN = 275`，有单测锁定。
+常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`，
+有单测锁定（`button_actions`、`parse_wpctl_volume_variants`）。
+滚轮上滚唤起菜单后 `MENU_COOLDOWN = 1.5s` 内不再重复拉起。
 
 ## 不可破坏的约束
 
 1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
 2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
-3. **ClickToFocus 焦点恢复**：KWin 默认点击聚焦，侧键按在桌面上会把焦点切到桌面窗口。
-   daemon 每 250ms 用 `poll_active()` 记录非桌面活跃窗口，触发后 `restore_focus()` 用
-   `kdotool windowactivate` 还回。改触发路径必须保留这一步（菜单和音量两条都要）。
+3. **ClickToFocus 焦点恢复（兜底）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
+   现在菜单和音量都由**滚轮**触发，滚轮不产生点击，实测零焦点事件；`restore_focus()`
+   仍保留作兜底（当前焦点不是桌面时它什么也不做）。若以后改回按键触发，必须保留这一步。
 4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）是菜单归中依赖的 socket 来源，
    用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
 5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；

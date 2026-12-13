@@ -22,19 +22,24 @@
 
 | 键位 | 代码 | 桌面时 | 应用窗口内 |
 | --- | --- | --- | --- |
-| 后退 X1 | 275 | 音量模式（覆盖层接管滚轮调音量，弹 OSD） | 原生后退 |
-| 前进 X2 | 276 | 唤出 `radial-menu` 并归中 | 原生前进 |
+| 滚轮上滚 | `REL_WHEEL -1` | 唤出 `radial-menu` 并归中（不切焦点） | 原生滚动 |
+| 滚轮下滚 | `REL_WHEEL +1` | 音量模式（覆盖层接管滚轮调音量，弹 OSD） | 原生滚动 |
+| 后退 X1 | 275 | 静音 / 取消静音（`wpctl` + OSD） | 原生后退 |
+| 前进 X2 | 276 | 播放 / 暂停（MPRIS，优先 Playing） | 原生前进 |
+| 滚轮中键 | 274 | 不接管，KDE 默认 | KDE 默认 |
 
-两个键都只在指针位于 KDE 桌面时接管（入口统一桌面门控）。
+全部动作都只在指针位于 KDE 桌面时接管（入口统一桌面门控）。
 
 ## 不抢焦点（硬性要求）
 
 - 音量覆盖层是 `zwlr_layer_surface`，且显式设置
   `keyboard_interactivity = None` —— 合成器永不把键盘焦点给它。
 - 程序从不绑定 `wl_keyboard`，不使用 xdg activation，不请求任何焦点。
-- 桌面点击聚焦恢复：KWin 默认 ClickToFocus，侧键按在桌面上本身会把焦点切到
-  桌面窗口。daemon 每 250ms 记录当前非桌面活跃窗口，触发后立即用
-  `kdotool windowactivate` 还回原窗口，所以菜单/覆盖层可见期间焦点仍在原应用。
+- 滚轮触发不切焦点：滚轮不产生点击，不触发 KWin 的 ClickToFocus，实测菜单弹出时
+  `windowActivated` 零事件。
+- 桌面点击聚焦恢复（兜底）：若触发路径含点击（如以后改回按键），KWin 会把焦点切到
+  桌面窗口；daemon 每 250ms 记录非桌面活跃窗口，触发后用 `kdotool windowactivate`
+  还回。滚轮路径下它通常什么都不做。
 - 启动 radial-menu 只是拉起外部进程，不向其索要焦点。
 - 测试脚本用 `kdotool getactivewindow` 在覆盖层出现前后对比焦点 id 并断言不变。
 
