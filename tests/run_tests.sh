@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rust 版自动化测试：单元测试 + 自检 + 覆盖层冒烟（含焦点不变断言）
+# Rust 版自动化测试：单元测试 + 自检 + 桌面判定 + 覆盖层冒烟（含焦点不变断言）
 set -eu
 cd "$(dirname "$0")/.."
 BIN=./target/release/mouse-sidekey-rust
@@ -9,6 +9,9 @@ cargo test --quiet
 
 echo "=== selftest ==="
 "$BIN" selftest
+
+echo "=== check ==="
+"$BIN" check
 
 echo "=== overlay 3 秒冒烟 + 焦点不变 ==="
 BEFORE=$(kdotool getactivewindow 2>/dev/null || echo none)
