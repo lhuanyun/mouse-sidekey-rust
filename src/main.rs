@@ -1,18 +1,17 @@
 //! mouse_sidekey (Rust) —— KDE Plasma 6 + Wayland 下鼠标侧键增强
 //!
 //! 目标（CX METAWAY M5）：
-//!   * 仅当指针位于 KDE 桌面时两个侧键才接管；应用窗口内保持原生行为。
-//!   * 前进键 X2 / BTN_EXTRA(276)：桌面时唤出 radial-menu 并把指针归中。
-//!   * 后退键 X1 / BTN_SIDE(275)：桌面时进入音量模式——透明覆盖层接管滚轮
-//!     调音量（弹 OSD），移动约 10px、按任意键、或 3 秒无操作即退出。
+//!   * 桌面中键 / 前进键 X2：唤出 radial-menu 并把指针归中。
+//!   * 桌面后退键 X1：音量模式（覆盖层接管滚轮，移动约 10px、按键或 3 秒无操作退出）。
+//!   * 应用窗口内：所有按键保持原生行为。
+//!
+//! 做法：常驻一个全透明的 layer-shell 垫层（Bottom 层：桌面之上、普通窗口之下，
+//! keyboard_interactivity=None）。垫层收到按键就说明指针在桌面，且点击它不转移焦点。
 //!
 //! 设计约束：
-//!   1. 不 grab：只被动读 /dev/input，从不调用 EVIOCGRAB；不用 uinput。
-//!   2. 不抢焦点：覆盖层是 layer-shell surface 且 keyboard_interactivity=None，
-//!      本程序从不绑定 wl_keyboard、从不请求键盘焦点，当前应用的输入焦点不变。
-//!   3. 音量模式靠临时 layer-shell 覆盖层接管指针事件，进程退出/被杀时
-//!      KWin 自动回收 surface；另有 15 秒硬上限与父进程看门狗。
-//!   4. kanata 不参与。
+//!   1. 不读 /dev/input、不 grab、不用 uinput。
+//!   2. 不抢焦点：从不绑定 wl_keyboard。
+//!   3. 代价：桌面图标、右键菜单、框选等点不到（垫层无法把点击转给桌面）。
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -23,7 +22,6 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -58,14 +56,12 @@ const RADIAL_MENU: &str = "/home/lhuanyun/lhy_linuxapp/memo_rust/target/release/
 
 const EDGE_MARGIN: f64 = 158.0; // 与 radial-menu src/config.rs 的 EDGE_MARGIN 一致
 
-const DEV_BY_ID: &str = "/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse";
-const DEV_NAME: &str = "CX METAWAY M5 Mouse";
-
+const BTN_MIDDLE: u16 = 274;
 const BTN_BACK: u16 = 275; // X1 后退键 BTN_SIDE
 const BTN_FORWARD: u16 = 276; // X2 前进键 BTN_EXTRA
 const MENU_BTN: u16 = BTN_FORWARD;
 const VOLUME_BTN: u16 = BTN_BACK;
-const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
+const BTN_NAMES: [(u16, &str); 3] = [(BTN_MIDDLE, "中键"), (BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
 
 const VOLUME_STEP: i32 = 5;
 const VOLUME_EXIT_MOVE: f64 = 10.0;
@@ -411,77 +407,6 @@ fn pointer_pos() -> Option<(f64, f64)> {
     Some((x, y))
 }
 
-fn cursor_window() -> String {
-    shell_kv(&kdo(&["getmouselocation", "--shell"]))
-        .get("WINDOW")
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn window_geometry(window_id: &str) -> Option<(f64, f64)> {
-    for line in kdo(&["getwindowgeometry", window_id]).lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("Geometry:") {
-            let mut it = rest.split('x');
-            let w: f64 = it.next()?.trim().parse().ok()?;
-            let h: f64 = it.next()?.trim().parse().ok()?;
-            return Some((w, h));
-        }
-    }
-    None
-}
-
-fn is_desktop(cache: &mut Option<ScreenCache>) -> (bool, String, Option<String>) {
-    let win = cursor_window();
-    if win.is_empty() {
-        return (false, "光标下没有窗口".into(), None);
-    }
-    let cls = kdo(&["getwindowclassname", &win]);
-    let cls = cls.trim();
-    if cls != "plasmashell" {
-        return (
-            false,
-            format!("光标下是窗口：{}", if cls.is_empty() { "未知" } else { cls }),
-            None,
-        );
-    }
-    let Some(geo) = window_geometry(&win) else {
-        return (false, "无法读取窗口尺寸".into(), None);
-    };
-    for r in screen_rects(cache) {
-        if (geo.0 - r.w).abs() <= 2.0 && (geo.1 - r.h).abs() <= 2.0 {
-            return (true, format!("桌面 {}x{}", geo.0 as i32, geo.1 as i32), Some(win));
-        }
-    }
-    (
-        false,
-        format!(
-            "是 plasmashell 但不是桌面（{}x{}，可能是面板）",
-            geo.0 as i32, geo.1 as i32
-        ),
-        None,
-    )
-}
-
-/// 决定触发后要把焦点恢复到的窗口：当前不在桌面就保持当前；被切到桌面时
-/// 回到此前记住的非桌面活跃窗口；没有可恢复的则不动。
-fn choose_restore_target(
-    current: &str,
-    desktop_id: Option<&str>,
-    prev_non_desktop: &Option<String>,
-) -> Option<String> {
-    if current.is_empty() {
-        return None;
-    }
-    if Some(current) != desktop_id {
-        return Some(current.to_string());
-    }
-    match prev_non_desktop {
-        Some(p) if Some(p.as_str()) != desktop_id => Some(p.clone()),
-        _ => None,
-    }
-}
-
 fn move_pointer_to(tx: f64, ty: f64) -> bool {
     for _ in 0..3 {
         let Some(cur) = pointer_pos() else { return false };
@@ -532,7 +457,7 @@ fn on_menu_button(code: u16, why: &str, cache: &mut Option<ScreenCache>) {
         where_txt = format!("，指针归中 ({cx:.0},{cy:.0})");
     }
     println!(
-        "侧键[{}] → 唤起 radial-menu（{why}）{where_txt}{note}",
+        "按键[{}] → 唤起 radial-menu（{why}）{where_txt}{note}",
         btn_name(code)
     );
 }
@@ -541,6 +466,9 @@ fn on_menu_button(code: u16, why: &str, cache: &mut Option<ScreenCache>) {
 
 struct OverlayState {
     test_mode: bool,
+    /// 常驻垫层：只收集按键，不因按键/移动/超时退出。
+    shield: bool,
+    pressed: Vec<u16>,
     started: Instant,
     last_activity: Instant,
     origin: Option<(f64, f64)>,
@@ -571,10 +499,14 @@ struct OverlayState {
 
 impl OverlayState {
     fn log(&self, msg: &str) {
-        println!(
-            "overlay[{}] {msg}",
-            if self.test_mode { "test" } else { "volume" }
-        );
+        let kind = if self.shield {
+            "shield"
+        } else if self.test_mode {
+            "test"
+        } else {
+            "volume"
+        };
+        println!("overlay[{kind}] {msg}");
     }
 
     fn exit(&mut self, reason: &str) {
@@ -605,7 +537,7 @@ impl OverlayState {
     }
 
     fn tick(&mut self) {
-        if self.exited {
+        if self.exited || self.shield {
             return;
         }
         let now = Instant::now();
@@ -625,6 +557,11 @@ impl OverlayState {
     }
 
     fn process_frame(&mut self) {
+        if self.shield {
+            self.frame_discrete = 0;
+            self.frame_axis = 0.0;
+            return;
+        }
         let discrete = self.frame_discrete;
         let axis = self.frame_axis;
         self.frame_discrete = 0;
@@ -808,6 +745,9 @@ impl Dispatch<WlPointer, ()> for OverlayState {
             } => {
                 let p = state.global_point(surface_x, surface_y);
                 state.pointer_pos = Some(p);
+                if state.shield {
+                    return;
+                }
                 let now = Instant::now();
                 if state.origin.is_none() {
                     state.origin = Some(p);
@@ -828,7 +768,13 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                     state.exit("鼠标移动");
                 }
             }
-            E::Button { button, .. } => {
+            E::Button { button, state: action, .. } => {
+                if state.shield {
+                    if action == WEnum::Value(wl_pointer::ButtonState::Pressed) {
+                        state.pressed.push(button as u16);
+                    }
+                    return;
+                }
                 if state.test_mode {
                     state.log(&format!("button-press {button}"));
                 }
@@ -928,10 +874,20 @@ empty_dispatch!(WlSurface);
 empty_dispatch!(WlBuffer);
 empty_dispatch!(ZwlrLayerShellV1);
 
-fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>) -> i32 {
+fn run_overlay(
+    test_mode: bool,
+    test_seconds: f64,
+    origin_xy: Option<(f64, f64)>,
+    mut daemon: Option<&mut Daemon>,
+) -> i32 {
+    let shield = daemon.is_some();
+    use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer;
+    let stack = if shield { Layer::Bottom } else { Layer::Overlay };
     let origin = origin_xy.or_else(pointer_pos);
     let mut state = OverlayState {
         test_mode,
+        shield,
+        pressed: Vec::new(),
         started: Instant::now(),
         last_activity: Instant::now(),
         origin,
@@ -955,7 +911,7 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
         frame_axis: 0.0,
         frame_discrete: 0,
         axis_acc: 0.0,
-        session: if test_mode { None } else { Some(VolumeSession::new()) },
+        session: if test_mode || shield { None } else { Some(VolumeSession::new()) },
     };
 
     let conn = match Connection::connect_to_env() {
@@ -983,14 +939,13 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
     let layer: ZwlrLayerSurfaceV1 = layer_shell.get_layer_surface(
         &surface,
         None,
-        wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer::Overlay,
-        "mouse-sidekey-volume".to_string(),
+        stack,
+        if shield { "mouse-sidekey-shield" } else { "mouse-sidekey-volume" }.to_string(),
         &qh,
         (),
     );
     // 不抢焦点：显式声明不要键盘焦点（协议层面保证合成器不向本 surface 投递键盘事件）。
     layer.set_keyboard_interactivity(layer_surface::KeyboardInteractivity::None);
-    layer.set_layer(wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer::Overlay);
     layer.set_exclusive_zone(-1);
     layer.set_anchor(
         layer_surface::Anchor::Top
@@ -1016,10 +971,19 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
     state.log(&format!(
         "start max={:.0}s {}",
         state.max_seconds,
-        if test_mode { "test" } else { "volume" }
+        if test_mode { "test" } else if shield { "shield" } else { "volume" }
     ));
 
     while !state.exited {
+        if let Some(d) = daemon.as_deref_mut() {
+            if STOP.load(Ordering::SeqCst) {
+                break;
+            }
+            d.kill_overlay_if_stuck();
+            for code in std::mem::take(&mut state.pressed) {
+                d.on_button(code);
+            }
+        }
         state.tick();
         if state.exited {
             break;
@@ -1058,28 +1022,7 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
     0
 }
 
-// ── 主进程：被动监听（不 grab）─────────────────────────────────────────────
-
-fn find_device() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("MOUSE_SIDEKEY_DEVICE") {
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    let by_id = PathBuf::from(DEV_BY_ID);
-    if by_id.exists() {
-        return Some(by_id);
-    }
-    for idx in 0..64 {
-        let name_path = format!("/sys/class/input/event{idx}/device/name");
-        if let Ok(name) = std::fs::read_to_string(&name_path) {
-            if name.trim() == DEV_NAME {
-                return Some(PathBuf::from(format!("/dev/input/event{idx}")));
-            }
-        }
-    }
-    None
-}
+// ── 主进程：垫层 + 按键分发 ─────────────────────────────────────────────
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -1104,54 +1047,23 @@ fn sleep_unless_stop(ms: u64) {
     }
 }
 
-/// 读取线程：只把按键事件发给主线程（移动/滚轮在此过滤掉）。
-fn spawn_reader(tx: Sender<(u16, i32)>) {
-    thread::spawn(move || {
-        while !STOP.load(Ordering::SeqCst) {
-            let Some(path) = find_device() else {
-                println!("找不到鼠标设备（{DEV_NAME}），1 秒后重试");
-                sleep_unless_stop(1000);
-                continue;
-            };
-            let mut dev = match evdev::Device::open(&path) {
-                Ok(d) => d,
-                Err(e) => {
-                    println!("打开 {} 失败：{e}，1 秒后重试", path.display());
-                    sleep_unless_stop(1000);
-                    continue;
-                }
-            };
-            println!("监听 {}（只读，不 grab）", path.display());
-            loop {
-                if STOP.load(Ordering::SeqCst) {
-                    return;
-                }
-                match dev.fetch_events() {
-                    Ok(events) => {
-                        for ev in events {
-                            if ev.event_type() == evdev::EventType::KEY {
-                                if tx.send((ev.code(), ev.value())).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        println!("读取 {} 失败：{e}，1 秒后重试", path.display());
-                        break;
-                    }
-                }
-            }
-        }
-    });
+#[derive(Debug, PartialEq)]
+enum Action {
+    Menu,
+    Volume,
+}
+
+fn button_action(code: u16) -> Option<Action> {
+    match code {
+        BTN_MIDDLE | MENU_BTN => Some(Action::Menu),
+        VOLUME_BTN => Some(Action::Volume),
+        _ => None,
+    }
 }
 
 struct Daemon {
     overlay: Option<(Child, Instant)>,
     cache: Option<ScreenCache>,
-    desktop_window_id: Option<String>,
-    prev_active: Option<String>,
-    last_poll: Instant,
 }
 
 impl Daemon {
@@ -1217,90 +1129,23 @@ impl Daemon {
         }
     }
 
-    /// 周期性记住当前活跃的非桌面窗口（供触发后恢复焦点）。
-    /// KWin 默认 ClickToFocus：侧键按在桌面上会把焦点切到桌面窗口，
-    /// 因此必须在触发前就记好原焦点，触发后立即还回去。
-    fn poll_active(&mut self) {
-        self.last_poll = Instant::now();
-        let id = kdo(&["getactivewindow"]);
-        let id = id.trim().to_string();
-        if id.is_empty() {
-            return;
-        }
-        if Some(&id) != self.desktop_window_id.as_ref() {
-            self.prev_active = Some(id);
-        }
-    }
-
-    fn restore_focus(&mut self) {
-        let current = kdo(&["getactivewindow"]);
-        let current = current.trim().to_string();
-        if let Some(target) = choose_restore_target(
-            &current,
-            self.desktop_window_id.as_deref(),
-            &self.prev_active,
-        ) {
-            if target != current && run_ok(&[KDO, "windowactivate", &target]) {
-                println!("焦点恢复 → {target}");
-            }
-        }
-    }
-
     fn on_button(&mut self, code: u16) {
-        // 桌面门控：两键都只在桌面接管，非桌面保持原生行为。
-        let (desktop, why, win_id) = is_desktop(&mut self.cache);
-        if desktop {
-            if let Some(id) = win_id {
-                self.desktop_window_id = Some(id);
-            }
-        }
-        if !desktop {
-            println!(
-                "侧键[{}] → 忽略（非桌面：{why}）",
-                btn_name(code)
-            );
+        let Some(action) = button_action(code) else { return };
+        if self.overlay_active() {
+            println!("按键[{}] → 音量覆盖层活跃中，忽略", btn_name(code));
             return;
         }
-        if code == MENU_BTN {
-            if self.overlay_active() {
-                println!(
-                    "侧键[{}] → 覆盖层活跃中，忽略（覆盖层将自行退出）",
-                    btn_name(code)
-                );
-                return;
-            }
-            on_menu_button(code, &why, &mut self.cache);
-            self.restore_focus();
-        } else if code == VOLUME_BTN {
-            if self.overlay_active() {
-                println!("侧键[{}] → 覆盖层已在运行，忽略", btn_name(code));
-                return;
-            }
-            self.spawn_overlay();
-            self.restore_focus();
+        match action {
+            Action::Menu => on_menu_button(code, "桌面", &mut self.cache),
+            Action::Volume => self.spawn_overlay(),
         }
     }
 
-    fn run(&mut self, rx: std::sync::mpsc::Receiver<(u16, i32)>) {
+    fn run(&mut self) {
         while !STOP.load(Ordering::SeqCst) {
-            if self.last_poll.elapsed() >= Duration::from_millis(250) {
-                self.poll_active();
-            }
-            self.kill_overlay_if_stuck();
-            let _ = self.overlay_active();
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok((code, value)) => {
-                    if value == 1 && (code == MENU_BTN || code == VOLUME_BTN) {
-                        self.on_button(code);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    eprintln!("读取线程已结束，1 秒后重试");
-                    thread::sleep(Duration::from_secs(1));
-                    break;
-                }
-            }
+            // 垫层被合成器关闭（如显示器变化）或连接失败时重建
+            run_overlay(false, 0.0, Some((0.0, 0.0)), Some(&mut *self));
+            sleep_unless_stop(1000);
         }
         self.terminate_overlay();
         println!("监听已停止");
@@ -1401,27 +1246,6 @@ fn run_selftest(volume_roundtrip: bool) -> i32 {
         format!("volume={VOLUME_BTN} menu={MENU_BTN}"),
         &mut failures,
     );
-    check(
-        "focus-restore-to-prev",
-        choose_restore_target("desktop-id", Some("desktop-id"), &Some("app-id".into()))
-            == Some("app-id".into()),
-        String::new(),
-        &mut failures,
-    );
-    check(
-        "focus-restore-keep-current",
-        choose_restore_target("app-id", Some("desktop-id"), &Some("other-id".into()))
-            == Some("app-id".into()),
-        String::new(),
-        &mut failures,
-    );
-    check(
-        "focus-restore-none-without-prev",
-        choose_restore_target("desktop-id", Some("desktop-id"), &None).is_none(),
-        String::new(),
-        &mut failures,
-    );
-
     for (name, path) in [
         ("tool-kdotool", KDO),
         ("tool-ydotool", YDOTOOL),
@@ -1533,16 +1357,11 @@ fn main() {
     match mode {
         "listen" => {
             install_signal_handlers();
-            let (tx, rx) = channel::<(u16, i32)>();
-            spawn_reader(tx);
             let mut daemon = Daemon {
                 overlay: None,
                 cache: None,
-                desktop_window_id: None,
-                prev_active: None,
-                last_poll: Instant::now() - Duration::from_secs(1),
             };
-            daemon.run(rx);
+            daemon.run();
         }
         "overlay" => {
             let mut origin = None;
@@ -1554,7 +1373,7 @@ fn main() {
             if let (Some(x), Some(y)) = (get_arg("--origin-x"), get_arg("--origin-y")) {
                 origin = Some((x, y));
             }
-            std::process::exit(run_overlay(false, OVERLAY_MAX_SECONDS, origin));
+            std::process::exit(run_overlay(false, OVERLAY_MAX_SECONDS, origin, None));
         }
         "overlay-test" => {
             let mut seconds = 10.0;
@@ -1563,12 +1382,7 @@ fn main() {
                     seconds = v;
                 }
             }
-            std::process::exit(run_overlay(true, seconds, None));
-        }
-        "check" => {
-            let mut cache = None;
-            let (desktop, why, _) = is_desktop(&mut cache);
-            println!("desktop={}  {why}", if desktop { "True" } else { "False" });
+            std::process::exit(run_overlay(true, seconds, None, None));
         }
         "center" => {
             match pointer_pos() {
@@ -1593,7 +1407,7 @@ fn main() {
         "selftest" => std::process::exit(run_selftest(false)),
         "selftest-volume" => std::process::exit(run_selftest(true)),
         _ => {
-            println!("未知模式：{mode}（可用：listen/check/center/volume/overlay-test/selftest/selftest-volume）");
+            println!("未知模式：{mode}（可用：listen/center/volume/overlay-test/selftest/selftest-volume）");
         }
     }
 }
@@ -1621,18 +1435,12 @@ mod tests {
     }
 
     #[test]
-    fn focus_restore_target_logic() {
-        let prev = Some("app-id".to_string());
-        assert_eq!(
-            choose_restore_target("desktop-id", Some("desktop-id"), &prev),
-            Some("app-id".to_string())
-        );
-        assert_eq!(
-            choose_restore_target("app-id", Some("desktop-id"), &prev),
-            Some("app-id".to_string())
-        );
-        assert_eq!(choose_restore_target("desktop-id", Some("desktop-id"), &None), None);
-        assert_eq!(choose_restore_target("", Some("desktop-id"), &prev), None);
+    fn button_actions() {
+        assert_eq!(button_action(274), Some(Action::Menu));
+        assert_eq!(button_action(276), Some(Action::Menu));
+        assert_eq!(button_action(275), Some(Action::Volume));
+        assert_eq!(button_action(272), None);
+        assert_eq!(button_action(273), None);
     }
 
     #[test]

@@ -28,21 +28,18 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 - 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
 - **不要装 systemd 服务**：用户明确要求用脚本运行；`mouse-sidekey*` 的 user unit 已删，不要加回来。
 
-## 功能映射（已对调，勿改回去）
+## 功能映射
 
-- **X1 后退键 (275)**：指针在**桌面**时进音量模式（滚轮调音量 + OSD）
-- **X2 前进键 (276)**：指针在**桌面**时唤出 radial-menu 并归中
-- 指针在应用窗口内：两键都忽略，保持原生后退/前进
-
-常量在 `src/main.rs`：`MENU_BTN = 276`、`VOLUME_BTN = 275`，有单测锁定。
+- 桌面 **中键 (274) / X2 前进键 (276)**：唤出 radial-menu 并归中
+- 桌面 **X1 后退键 (275)**：音量模式
+- 应用窗口内：保持原生行为
 
 ## 不可破坏的约束
 
-1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
+1. **不读 /dev/input、不 grab、不用 uinput**。历史上 grab+uinput 转发反复卡死。
 2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
-3. **ClickToFocus 焦点恢复**：KWin 默认点击聚焦，侧键按在桌面上会把焦点切到桌面窗口。
-   daemon 每 250ms 用 `poll_active()` 记录非桌面活跃窗口，触发后 `restore_focus()` 用
-   `kdotool windowactivate` 还回。改触发路径必须保留这一步（菜单和音量两条都要）。
+3. **按键来源是常驻垫层**（`Layer::Bottom`，透明，namespace `mouse-sidekey-shield`）。
+   收到按键即表示指针在桌面，不要加回 kdotool 桌面判定或焦点恢复。
 4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）是菜单归中依赖的 socket 来源，
    用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
 5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；
@@ -70,7 +67,7 @@ sh tests/run_tests.sh        # 会真实映射约 3 秒透明覆盖层，期间�
 cp target/release/mouse-sidekey-rust /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust
 cp mouse-sidekey.sh /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh start
-# 按改动范围实测：桌面 X1 音量 / X2 菜单、应用内两键保持原生、焦点恢复
+# 按改动范围实测：桌面中键/X2 菜单、X1 音量，应用内保持原生，焦点不变
 git add -A && git commit -m "..." && git push
 # 改了 README.md / AGENTS.md 时同步到部署目录，然后清理编译缓存（保留源码）
 cp README.md AGENTS.md /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
@@ -79,10 +76,8 @@ rm -rf target
 
 ## 已知限制
 
-- 侧键按下的那一下仍会到达当前窗口（被动监听固有限制）；桌面那下靠上述焦点恢复补救。
-- 音量模式期间的点击会被覆盖层吞掉并退出模式。
-- 只建一个 layer surface（输出由合成器决定），多屏坐标按 `wl_output` geometry 偏移换算。
-- 桌面判定依赖 `kdotool`：窗口 class 为 `plasmashell` 且几何 ≈ 屏幕逻辑尺寸。
+- 桌面图标、右键菜单、框选、拖放到桌面全部失效（停掉本程序即恢复）。
+- 只铺一个垫层，多显示器时只有一块屏幕生效。
 - 菜单圆心预测里的 `EDGE_MARGIN=158` 必须与 radial-menu 源码 `src/config.rs` 一致。
 
 ## 外部依赖
@@ -90,5 +85,3 @@ rm -rf target
 - radial-menu 二进制：`~/lhy_linuxapp/memo_rust/target/release/radial-menu`
   （其源码在 GitHub `lhuanyun/memo_rust`，不在本项目内，本项目只负责拉起它并归中指针）
 - 工具：`kdotool`、`ydotool`、`wpctl`、`qdbus6`、`kscreen-doctor`
-- 设备默认路径：`/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse`
-  （测试用 `MOUSE_SIDEKEY_DEVICE` 环境变量可临时指向 ydotool 虚拟设备）
