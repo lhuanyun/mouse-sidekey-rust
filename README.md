@@ -21,8 +21,10 @@
 
 | 键位 | 桌面时 | 应用窗口内 |
 | --- | --- | --- |
-| 中键、前进 X2 | 唤出 `radial-menu` 并归中 | 原生行为 |
-| 后退 X1 | 音量模式 | 原生后退 |
+| 中键 | 静音 / 取消静音 | 原生行为 |
+| 前进 X2 | 唤出 `radial-menu` 并归中 | 原生行为 |
+| 后退 X1 | 播放 / 暂停（MPRIS） | 原生后退 |
+| 滚轮 | 调音量（每格 ±5%，带 OSD） | 原生滚动 |
 
 ## 不抢焦点
 
@@ -44,13 +46,14 @@
 
 ## 设计要点
 
-- 音量会话缓存当前值、100ms 合并刷写，退出时 flush。
-- 覆盖层自带 15 秒上限，父进程 20 秒看门狗强杀。
+- 音量会话缓存当前值、100ms 合并刷写，空闲时 flush。
+- 垫层常驻；被合成器关闭（显示器变化、连接中断）时 1 秒后自动重建。
+- 播放/暂停走 MPRIS（`qdbus6`），不依赖 `playerctl`。
 
 ## 构建与测试
 
 ```bash
-cd ~/Desktop/mouse-sidekey-rust
+cd ~/lhy_linuxapp/mouse-sidekey/repo
 cargo build --release
 cargo test
 ./target/release/mouse-sidekey-rust selftest
