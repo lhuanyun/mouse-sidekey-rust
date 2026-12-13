@@ -2,10 +2,10 @@
 //!
 //! 目标（CX METAWAY M5）：
 //!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
-//!   * 滚轮上滚：桌面时唤出 radial-menu 并把指针归中。滚轮不产生点击，
-//!     不触发 KWin 的 ClickToFocus，因此不会切走焦点。
-//!   * 滚轮下滚：桌面时进入音量模式——透明覆盖层接管滚轮调音量（弹 OSD），
+//!   * 滚轮上滚：桌面时进入音量模式——透明覆盖层接管滚轮调音量（弹 OSD），
 //!     移动约 10px、按任意键、或 3 秒无操作即退出。
+//!   * 滚轮下滚：桌面时唤出 radial-menu 并把指针归中。滚轮不产生点击，
+//!     不触发 KWin 的 ClickToFocus，因此不会切走焦点。
 //!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
 //!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
 //!   * 滚轮中键 BTN_MIDDLE(274)：不接管，保持 KDE 桌面默认行为。
@@ -1410,18 +1410,18 @@ impl Daemon {
             self.desktop_window_id = Some(id);
         }
         if dir < 0 {
-            // 上滚 → radial-menu
+            // 上滚 → 音量模式
+            self.spawn_overlay();
+            self.restore_focus();
+        } else if dir > 0 {
+            // 下滚 → radial-menu
             if let Some(t) = self.last_menu {
                 if t.elapsed().as_secs_f64() < MENU_COOLDOWN {
                     return;
                 }
             }
             self.last_menu = Some(Instant::now());
-            on_menu_button("滚轮上滚", &why, &mut self.cache);
-            self.restore_focus();
-        } else if dir > 0 {
-            // 下滚 → 音量模式
-            self.spawn_overlay();
+            on_menu_button("滚轮下滚", &why, &mut self.cache);
             self.restore_focus();
         }
     }
