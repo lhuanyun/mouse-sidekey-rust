@@ -2,8 +2,7 @@
 //!
 //! 目标（CX METAWAY M5）：
 //!   * 仅当指针位于 KDE 桌面时接管；应用窗口内保持原生行为。
-//!   * 滚轮下滚：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+W**（不切焦点）。
-//!   * 滚轮上滚：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+T**（不切焦点）。
+//!   * 滚轮手势（指针在桌面时，0.8s 内）：先下后上 → **Ctrl+W**；先上后下 → **Ctrl+T**。
 //!   * 手动子命令：`volume` 进音量模式、`menu` 唤出 radial-menu（供外部快捷键绑定）。
 //!   * 前进键 X2 / BTN_EXTRA(276)：桌面时播放/暂停（MPRIS）。
 //!   * 后退键 X1 / BTN_SIDE(275)：桌面时静音/取消静音（wpctl + OSD）。
@@ -71,10 +70,8 @@ const MUTE_BTN: u16 = BTN_BACK;
 /// 前进键 → 播放/暂停
 const PLAYPAUSE_BTN: u16 = BTN_FORWARD;
 const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
-/// 滚轮触发阈值：同方向累计格数达到此值才触发。
-const WHEEL_TRIGGER_STEPS: i32 = 1;
-/// 滚轮累计的时间窗口（秒）：超过此时长没新滚轮就重置累计。
-const WHEEL_ACC_WINDOW: f64 = 0.6;
+/// 滚轮手势窗口（秒）：相邻两格必须在这个时长内完成才算组合手势。
+const GESTURE_WINDOW: f64 = 0.8;
 /// REL_WHEEL 的事件码（evdev）。
 const REL_WHEEL: u16 = 8;
 
@@ -140,24 +137,14 @@ fn moved_beyond(origin: (f64, f64), current: (f64, f64), threshold: f64) -> bool
     (current.0 - origin.0).hypot(current.1 - origin.1) > threshold
 }
 
-/// 滚轮累计判定：同方向累计到 threshold 格才返回方向，否则返回 None。
-/// 方向反转会重置累计；触发后累计清零。
-fn wheel_should_fire(acc: &mut i32, dir: i32, threshold: i32) -> Option<i32> {
-    let step = dir.signum();
-    if step == 0 {
+/// 手势判定：上一格与当前格方向相反且间隔在 window 内才算组合手势。
+/// 返回第一格的方向（<0 先上、>0 先下），供调用方决定发哪个组合键。
+fn gesture_first_dir(prev: Option<i32>, cur: i32, elapsed: f64, window: f64) -> Option<i32> {
+    let prev = prev?;
+    if cur == 0 || prev == 0 || prev == cur {
         return None;
     }
-    if (*acc > 0 && step < 0) || (*acc < 0 && step > 0) {
-        *acc = 0;
-    }
-    *acc += step;
-    if acc.abs() >= threshold {
-        let fired = acc.signum();
-        *acc = 0;
-        Some(fired)
-    } else {
-        None
-    }
+    (elapsed <= window).then_some(prev)
 }
 
 /// 用 ydotool 向当前焦点窗口发送 Ctrl+<key>，不改变焦点。
@@ -1318,9 +1305,8 @@ struct Daemon {
     desktop_window_id: Option<String>,
     prev_active: Option<String>,
     last_poll: Instant,
-    /// 滚轮累计格数（带符号）与上次滚轮时间，用于阈值判定。
-    wheel_acc: i32,
-    last_wheel: Option<Instant>,
+    /// 上一格的方向与时间（用于组合手势判定）。
+    last_dir: Option<(i32, Instant)>,
 }
 
 impl Daemon {
@@ -1420,8 +1406,10 @@ impl Daemon {
         }
     }
 
-    /// 滚轮：指针在桌面时，下滚发送 Ctrl+W、上滚发送 Ctrl+T。
-    /// 直接发给当前焦点窗口，**不切换焦点**（焦点在应用上时才有效）。
+    /// 滚轮组合手势：指针在桌面时，
+    ///   先下滚一格再上滚一格（0.8s 内）→ 发送 Ctrl+W
+    ///   先上滚一格再下滚一格（0.8s 内）→ 发送 Ctrl+T
+    /// 单格或同方向连续滚动不触发。按键直接发给当前焦点窗口，不切换焦点。
     fn on_wheel(&mut self, dir: i32) {
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if !desktop {
@@ -1430,26 +1418,31 @@ impl Daemon {
         if let Some(id) = win_id {
             self.desktop_window_id = Some(id);
         }
-        // 时间窗口外重置累计，避免零散滚动攒够阈值。
-        let now = Instant::now();
-        if let Some(t) = self.last_wheel {
-            if now.duration_since(t).as_secs_f64() > WHEEL_ACC_WINDOW {
-                self.wheel_acc = 0;
-            }
+        let step = dir.signum();
+        if step == 0 {
+            return;
         }
-        self.last_wheel = Some(now);
-        let Some(fired) = wheel_should_fire(&mut self.wheel_acc, dir, WHEEL_TRIGGER_STEPS) else {
+        let now = Instant::now();
+        let prev = self.last_dir;
+        let prev_dir = prev.map(|(d, _)| d);
+        let elapsed = prev
+            .map(|(_, t)| now.duration_since(t).as_secs_f64())
+            .unwrap_or(f64::MAX);
+        // 先记录本格，构成手势时再清空，避免连锁触发。
+        self.last_dir = Some((step, now));
+        let Some(first) = gesture_first_dir(prev_dir, step, elapsed, GESTURE_WINDOW) else {
             return;
         };
-        let (name, key) = if fired > 0 {
-            ("下滚 Ctrl+W", KEY_W)
+        self.last_dir = None;
+        let (name, key) = if first < 0 {
+            ("上→下 Ctrl+T", KEY_T)
         } else {
-            ("上滚 Ctrl+T", KEY_T)
+            ("下→上 Ctrl+W", KEY_W)
         };
         if send_ctrl_key(key) {
-            println!("滚轮{name} → 已发送给当前焦点窗口（{why}）");
+            println!("滚轮手势 {name} → 已发送给当前焦点窗口（{why}）");
         } else {
-            eprintln!("滚轮{name} → ydotool key 失败");
+            eprintln!("滚轮手势 {name} → ydotool key 失败");
         }
     }
 
@@ -1714,8 +1707,7 @@ fn main() {
                 desktop_window_id: None,
                 prev_active: None,
                 last_poll: Instant::now() - Duration::from_secs(1),
-                wheel_acc: 0,
-                last_wheel: None,
+                last_dir: None,
             };
             daemon.run(rx);
         }
@@ -1840,21 +1832,19 @@ mod tests {
     }
 
     #[test]
-    fn wheel_requires_two_steps() {
-        let mut acc = 0;
-        // 单格不触发
-        assert_eq!(wheel_should_fire(&mut acc, 1, 2), None);
-        // 同方向第二格才触发，并清零
-        assert_eq!(wheel_should_fire(&mut acc, 1, 2), Some(1));
-        assert_eq!(acc, 0);
-        // 方向反转重置累计
-        let mut acc = 0;
-        assert_eq!(wheel_should_fire(&mut acc, 1, 2), None);
-        assert_eq!(wheel_should_fire(&mut acc, -1, 2), None);
-        assert_eq!(wheel_should_fire(&mut acc, -1, 2), Some(-1));
+    fn gesture_requires_reversal() {
+        // 单格（无上一格）不触发
+        assert_eq!(gesture_first_dir(None, -1, 0.1, 0.8), None);
+        // 同方向不触发
+        assert_eq!(gesture_first_dir(Some(-1), -1, 0.1, 0.8), None);
+        // 超时不触发
+        assert_eq!(gesture_first_dir(Some(-1), 1, 1.0, 0.8), None);
+        // 先上后下 → 返回 -1（调用方发 Ctrl+T）
+        assert_eq!(gesture_first_dir(Some(-1), 1, 0.1, 0.8), Some(-1));
+        // 先下后上 → 返回 1（调用方发 Ctrl+W）
+        assert_eq!(gesture_first_dir(Some(1), -1, 0.1, 0.8), Some(1));
         // 0 值忽略
-        let mut acc = 0;
-        assert_eq!(wheel_should_fire(&mut acc, 0, 2), None);
+        assert_eq!(gesture_first_dir(Some(1), 0, 0.1, 0.8), None);
     }
 
     #[test]

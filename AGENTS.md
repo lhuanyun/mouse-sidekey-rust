@@ -30,11 +30,11 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 ## 功能映射（勿改回去）
 
-- **滚轮下滚**：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+W**（不切焦点）
-- **滚轮上滚**：指针在**桌面**时，向当前焦点窗口发送 **Ctrl+T**（不切焦点）
-  典型用途：指针放桌面上遥控浏览器标签页（下滚关标签、上滚开标签）。
-- **防误触**：`WHEEL_TRIGGER_STEPS = 1`（每格触发），累计窗口 `WHEEL_ACC_WINDOW = 0.6s`；
-  想改回多格触发只需调这个常量。
+- **滚轮手势（组合）**：指针在**桌面**时，0.8s 内完成两格且方向相反才触发：
+  - 先**下**滚一格 → 再**上**滚一格 → 发送 **Ctrl+W**（关标签）
+  - 先**上**滚一格 → 再**下**滚一格 → 发送 **Ctrl+T**（开标签）
+  单格、同方向连滚、超过 `GESTURE_WINDOW = 0.8s` 都不触发。
+  按键直接发给当前焦点窗口，不切换焦点。
 - **手动子命令**：`mouse-sidekey-rust volume` 进音量模式、`menu` 唤出 radial-menu
   （滚轮不再触发它们，留给外部快捷键绑定用）。
 - **X1 后退键 (275)**：指针在**桌面**时静音/取消静音（`wpctl` + OSD）
@@ -43,8 +43,8 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 - 指针在应用窗口内：全部忽略，保持原生行为
 
 常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`、
-`KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`，有单测锁定
-（`button_actions`、`parse_wpctl_volume_variants`、`wheel_requires_two_steps`）。
+`KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`，有单测锁定
+（`button_actions`、`parse_wpctl_volume_variants`、`gesture_requires_reversal`）。
 
 ## 不可破坏的约束
 
