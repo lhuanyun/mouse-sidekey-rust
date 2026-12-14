@@ -29,7 +29,7 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 - **滚轮两格组合**：指针在**桌面**时，相邻两格间隔 ≤ `GESTURE_WINDOW = 0.8s` 才成组：
   - **上上** → 进音量模式（覆盖层接管滚轮调音量 + OSD）
-  - **下下** → 唤出 radial-menu 并归中
+  - **下下** → 唤出 radial-menu（**不移动指针**，菜单在光标当前位置弹出）
   - **下上** → 发送 **Ctrl+W**（关标签）
   - **上下** → 发送 **Ctrl+T**（开标签）
   单格、三格以上、超时都不触发。Ctrl 键直接发给当前焦点窗口，不切换焦点。
@@ -51,13 +51,15 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 3. **ClickToFocus 焦点恢复（备用）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
    滚轮和侧键都不产生点击，实测零焦点事件；`restore_focus()` 保留作备用（当前无调用点）。
    若以后改回按键触发菜单/覆盖层，必须重新接上。
-4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）是菜单归中依赖的 socket 来源，
+4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）提供 socket，
    用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
-5. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；
+5. **唤出 radial-menu 不得移动指针**：用户明确要求不要归中/不要 `ydotool mousemove`；
+   菜单在光标当前位置弹出，靠边贴边与完整显示由 radial-menu 自己处理。
+6. **滚轮帧逻辑**：`wl_pointer` 原始帧，`axis_discrete` 优先（每格 ±1，该格的 `axis` 是孪生重复、忽略）；
    无离散时用 `axis` 兜底，`AXIS_PER_NOTCH = 15.0`（实测原始 axis 每格 15.0）。方向：>0 为向下滚（音量 −）。
-6. **音量会话**：`VolumeSession` 缓存当前值、100ms 合并刷写、退出时 flush、钳制 0–100；
+7. **音量会话**：`VolumeSession` 缓存当前值、100ms 合并刷写、退出时 flush、钳制 0–100；
    evdev 数值一律按有符号解析（历史无符号 bug 导致音量冲爆）。
-7. **子进程不继承代理**：`mouse-sidekey.sh` 启动前 `unset http_proxy/...`，
+8. **子进程不继承代理**：`mouse-sidekey.sh` 启动前 `unset http_proxy/...`，
    `spawn_detached()` 对子进程 `env_remove` 全部代理变量（`PROXY_VARS`）。
    会话代理（`127.0.0.1:1081`）会让 radial-menu / command_board 里的局部网请求
    走代理超时（Board 卡片全变「…」）；radial-menu 的 `proc::sh()` 和
@@ -104,12 +106,11 @@ cd / && rm -rf /tmp/ms-src /tmp/ms-build
 - 音量模式期间的点击会被覆盖层吞掉并退出模式。
 - 只建一个 layer surface（输出由合成器决定），多屏坐标按 `wl_output` geometry 偏移换算。
 - 桌面判定依赖 `kdotool`：窗口 class 为 `plasmashell` 且几何 ≈ 屏幕逻辑尺寸。
-- 菜单圆心预测里的 `EDGE_MARGIN=158` 必须与 radial-menu 源码 `src/config.rs` 一致。
 
 ## 外部依赖
 
 - radial-menu 二进制：`~/lhy_linuxapp/memo_rust/target/release/radial-menu`
-  （其源码在 GitHub `lhuanyun/memo_rust`，不在本项目内，本项目只负责拉起它并归中指针）
+  （其源码在 GitHub `lhuanyun/memo_rust`，不在本项目内，本项目只负责拉起它，不移动指针）
 - 工具：`kdotool`、`ydotool`、`wpctl`、`qdbus6`、`kscreen-doctor`
 - 设备默认路径：`/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse`
   （测试用 `MOUSE_SIDEKEY_DEVICE` 环境变量可临时指向 ydotool 虚拟设备）

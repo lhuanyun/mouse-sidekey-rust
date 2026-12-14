@@ -60,8 +60,6 @@ const WPCTL: &str = "/usr/bin/wpctl";
 const QDBUS: &str = "/usr/bin/qdbus6";
 const RADIAL_MENU: &str = "/home/lhuanyun/lhy_linuxapp/memo_rust/target/release/radial-menu";
 
-const EDGE_MARGIN: f64 = 158.0; // 与 radial-menu src/config.rs 的 EDGE_MARGIN 一致
-
 const DEV_BY_ID: &str = "/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse";
 const DEV_NAME: &str = "CX METAWAY M5 Mouse";
 
@@ -88,8 +86,6 @@ const VOLUME_TIMEOUT: f64 = 3.0;
 const MOVE_SETTLE_SECONDS: f64 = 1.0;
 const OVERLAY_MAX_SECONDS: f64 = 15.0;
 const OVERLAY_HARD_SECONDS: f64 = 20.0;
-const MENU_SHOW_WAIT_MS: u64 = 80;
-const RECENTER_TOL: f64 = 2.0;
 const SCREEN_CACHE_SEC: f64 = 60.0;
 /// wl_pointer 原始 axis 每格滚轮的增量（实测：KWin 发出的 axis 每格 15.0，
 /// 与同格的 axis_discrete=±1 并存；离散缺席时的兜底累计按此校准）
@@ -103,32 +99,6 @@ struct Rect {
     y: f64,
     w: f64,
     h: f64,
-}
-
-fn menu_center_calc(px: f64, py: f64, rects: &[Rect], margin: f64) -> (f64, f64) {
-    if rects.is_empty() {
-        return (px, py);
-    }
-    let mut screen = &rects[0];
-    for r in rects {
-        if px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h {
-            screen = r;
-            break;
-        }
-    }
-    let lx = px - screen.x;
-    let ly = py - screen.y;
-    let cx = if screen.w > 2.0 * margin {
-        lx.clamp(margin, screen.w - margin)
-    } else {
-        lx.clamp(0.0, screen.w)
-    };
-    let cy = if screen.h > 2.0 * margin {
-        ly.clamp(margin, screen.h - margin)
-    } else {
-        ly.clamp(0.0, screen.h)
-    };
-    (screen.x + cx, screen.y + cy)
 }
 
 fn is_vertical(axis: WEnum<wl_pointer::Axis>) -> bool {
@@ -646,22 +616,6 @@ fn choose_restore_target(
     }
 }
 
-fn move_pointer_to(tx: f64, ty: f64) -> bool {
-    for _ in 0..3 {
-        let Some(cur) = pointer_pos() else { return false };
-        let dx = (tx - cur.0).round() as i32;
-        let dy = (ty - cur.1).round() as i32;
-        if (dx as f64).abs() <= RECENTER_TOL && (dy as f64).abs() <= RECENTER_TOL {
-            return true;
-        }
-        if !run_ok(&[YDOTOOL, "mousemove", "--", &dx.to_string(), &dy.to_string()]) {
-            return false;
-        }
-        thread::sleep(Duration::from_millis(30));
-    }
-    false
-}
-
 fn btn_name(code: u16) -> String {
     BTN_NAMES
         .iter()
@@ -680,22 +634,13 @@ fn launch_menu() -> bool {
     true
 }
 
-fn on_menu_button(source: &str, why: &str, cache: &mut Option<ScreenCache>) {
-    let pos = pointer_pos();
-    let center = pos.map(|(x, y)| menu_center_calc(x, y, &screen_rects(cache), EDGE_MARGIN));
+/// 唤起 radial-menu。不移动指针：菜单直接在光标当前位置弹出，
+/// 靠边时的贴边由 radial-menu 自己处理。
+fn on_menu_button(source: &str, why: &str) {
     if !launch_menu() {
         return;
     }
-    let mut note = "";
-    let mut where_txt = String::new();
-    if let Some((cx, cy)) = center {
-        thread::sleep(Duration::from_millis(MENU_SHOW_WAIT_MS));
-        if !move_pointer_to(cx, cy) {
-            note = "（指针归中失败）";
-        }
-        where_txt = format!("，指针归中 ({cx:.0},{cy:.0})");
-    }
-    println!("{source} → 唤起 radial-menu（{why}）{where_txt}{note}");
+    println!("{source} → 唤起 radial-menu（{why}）");
 }
 
 // ── 音量覆盖层（wl_pointer + layer-shell，不抢键盘焦点）──────────────────
@@ -1488,7 +1433,7 @@ impl Daemon {
                 self.spawn_overlay();
             }
             WheelAction::Menu => {
-                on_menu_button("滚轮 下下", &why, &mut self.cache);
+                on_menu_button("滚轮 下下", &why);
                 self.restore_focus();
             }
             WheelAction::CtrlW | WheelAction::CtrlT => {
@@ -1602,25 +1547,6 @@ fn run_selftest(volume_roundtrip: bool) -> i32 {
     check("move-eq10", !moved_beyond((0.0, 0.0), (6.0, 8.0), 10.0), String::new(), &mut failures);
     check("move-gt10", moved_beyond((0.0, 0.0), (6.0, 9.0), 10.0), String::new(), &mut failures);
 
-    let rects = [Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1152.0 }];
-    check(
-        "center-topleft",
-        menu_center_calc(10.0, 10.0, &rects, EDGE_MARGIN) == (158.0, 158.0),
-        String::new(),
-        &mut failures,
-    );
-    check(
-        "center-bottomright",
-        menu_center_calc(2040.0, 1140.0, &rects, EDGE_MARGIN) == (1890.0, 994.0),
-        String::new(),
-        &mut failures,
-    );
-    check(
-        "center-inside",
-        menu_center_calc(1000.0, 500.0, &rects, EDGE_MARGIN) == (1000.0, 500.0),
-        String::new(),
-        &mut failures,
-    );
     check(
         "button-mapping",
         (MUTE_BTN, PLAYPAUSE_BTN) == (275, 276),
@@ -1797,8 +1723,7 @@ fn main() {
         }
         "menu" => {
             // 手动唤出 radial-menu（供外部快捷键调用）
-            let mut cache = None;
-            on_menu_button("命令行", "手动触发", &mut cache);
+            on_menu_button("命令行", "手动触发");
         }
         "overlay" => {
             let mut origin = None;
@@ -1826,19 +1751,14 @@ fn main() {
             let (desktop, why, _) = is_desktop(&mut cache);
             println!("desktop={}  {why}", if desktop { "True" } else { "False" });
         }
-        "center" => {
-            match pointer_pos() {
-                None => println!("拿不到指针位置"),
-                Some((x, y)) => {
-                    let mut cache = None;
-                    let rects = screen_rects(&mut cache);
-                    println!(
-                        "pointer=({x:.0},{y:.0})  menu_center={:?}  screens={rects:?}",
-                        menu_center_calc(x, y, &rects, EDGE_MARGIN)
-                    );
-                }
+        "center" => match pointer_pos() {
+            None => println!("拿不到指针位置"),
+            Some((x, y)) => {
+                let mut cache = None;
+                let rects = screen_rects(&mut cache);
+                println!("pointer=({x:.0},{y:.0})  screens={rects:?}");
             }
-        }
+        },
         "volume-show" => {
             let v = volume_percent();
             println!("当前音量 {}%", v.map(|x| x.to_string()).unwrap_or_else(|| "-".into()));
@@ -1923,13 +1843,6 @@ mod tests {
         assert_eq!(parse_wpctl_volume("Volume: 1.00\n"), Some((100, false)));
         assert_eq!(parse_wpctl_volume("Volume: 0.00 [MUTED]\n"), Some((0, true)));
         assert_eq!(parse_wpctl_volume("garbage"), None);
-    }
-
-    #[test]
-    fn center_clamps_to_margin() {
-        let rects = [Rect { x: 0.0, y: 0.0, w: 2048.0, h: 1152.0 }];
-        assert_eq!(menu_center_calc(10.0, 10.0, &rects, 158.0), (158.0, 158.0));
-        assert_eq!(menu_center_calc(2040.0, 1140.0, &rects, 158.0), (1890.0, 994.0));
     }
 
     #[test]
