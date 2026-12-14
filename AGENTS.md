@@ -9,22 +9,19 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 ## 本地布局（部署目录）
 
+本机同一项目只保留这一个目录，**不放源码克隆、不放 `target/`**（对齐 `script-launcher-rust`、
+`voinput-rs`、`tkbd-linux-x86_64_rs` 的留存规则）：
+
 ```
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
 ├── mouse-sidekey-rust   运行中的二进制
 ├── mouse-sidekey.sh     启动脚本（start/stop/restart/status/logs/run）
-├── README.md            使用说明
-├── AGENTS.md            本文件：交接、约束与修改流程
-└── repo/                 源码仓库克隆（常驻，保留 .git）
-    ├── src/main.rs      全部逻辑（单文件）
-    ├── tests/           shell 端到端测试脚本
-    └── Cargo.toml / Cargo.lock
+├── README.md            使用说明（仓库副本）
+└── AGENTS.md            本文件：交接、约束与修改流程（仓库副本）
 ```
 
-源码常驻在 `repo/`（下面 GitHub 私有仓库的克隆，保留 `.git`），直接在里面改、编译、推送；
-`repo/target/` 只是本机编译缓存，清理时删它即可，源码与历史保留。
-
 - GitHub（私有）：https://github.com/lhuanyun/mouse-sidekey-rust （`master`）
+- 需要改代码时按下面「改代码流程」临时克隆到 `/tmp`，改完推送后删除。
 - 运行状态：pid 与日志在 `~/.local/state/mouse-sidekey-rust/`；无参数运行脚本即 `start`
 - **不要装 systemd 服务**：用户明确要求用脚本运行；`mouse-sidekey*` 的 user unit 已删，不要加回来。
 
@@ -66,27 +63,40 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
    走代理超时（Board 卡片全变「…」）；radial-menu 的 `proc::sh()` 和
    `command_board.py` 里也有对应清理/绕过，三处都不能删。
 
-## 改代码流程
+## 改代码流程（本机不留源码、不留 target）
+
+需要改代码时才拉取源码，临时克隆与构建缓存都在 `/tmp` 里，改完推送后删除：
 
 ```bash
-# 源码常驻 repo/；在这里改、测、推送，不要再用 /tmp 临时克隆
-cd /home/lhuanyun/lhy_linuxapp/mouse-sidekey/repo
-# 改 src/main.rs；纯逻辑必须加 #[cfg(test)] 单测
-cargo test
-cargo build --release
-./target/release/mouse-sidekey-rust selftest
+# 1. 拉取源码到临时目录
+git clone git@github.com:lhuanyun/mouse-sidekey-rust.git /tmp/ms-src
+cd /tmp/ms-src
+
+# 2. 改 src/main.rs；纯逻辑必须加 #[cfg(test)] 单测
+CARGO_TARGET_DIR=/tmp/ms-build/target cargo test --locked
+CARGO_TARGET_DIR=/tmp/ms-build/target cargo build --release --locked
+/tmp/ms-build/target/release/mouse-sidekey-rust selftest
 sh tests/run_tests.sh        # 会真实映射约 3 秒透明覆盖层，期间勿做重要操作
-# 先停再拷：运行中的二进制不能被覆写（ETXTBSY）
+
+# 3. 备份旧二进制
+cp /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust \
+   ~/.cache/pi-sandbox/mouse-sidekey-rust-$(git rev-parse --short=7 HEAD).bak
+
+# 4. 先停再拷：运行中的二进制不能被覆写（ETXTBSY）
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh stop
-cp target/release/mouse-sidekey-rust /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust
+cp /tmp/ms-build/target/release/mouse-sidekey-rust /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey-rust
 cp mouse-sidekey.sh /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh start
-# 按改动范围实测：桌面 X1 音量 / X2 菜单、应用内两键保持原生、焦点恢复
+
+# 5. 按改动范围实测：桌面滚轮组合 / X1 静音 / X2 播放暂停、应用内保持原生
+
+# 6. 推送 + 同步文档副本 + 清理临时源码与构建缓存
 git add -A && git commit -m "..." && git push
-# 改了 README.md / AGENTS.md 时同步到部署目录，然后清理编译缓存（保留源码）
 cp README.md AGENTS.md /home/lhuanyun/lhy_linuxapp/mouse-sidekey/
-rm -rf target
+cd / && rm -rf /tmp/ms-src /tmp/ms-build
 ```
+
+`/tmp` 是 3.8G 的 tmpfs；本工程构建缓存会占空间，结束后务必清理。
 
 ## 已知限制
 
