@@ -44,6 +44,12 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 `KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`，有单测锁定
 （`button_actions`、`parse_wpctl_volume_variants`、`wheel_pair_actions`）。
 
+## 待办事项
+
+- **光标周围视觉反馈（待实现，详见根目录 `TODO.md`）**：下次修改 Linux 版时补上
+  音量模式蓝色光圈、X1 静音绿色水波纹、X2 播放/暂停紫色水波纹（对齐 Windows 版视觉反馈；
+  具体配色、时长和验收项见 `TODO.md`）。只做视觉反馈，不改现有手势映射、桌面门控与约束。
+
 ## 不可破坏的约束
 
 1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。

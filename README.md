@@ -39,6 +39,11 @@ Ctrl 键直接发给当前焦点窗口，**不切换焦点**；指针可以一�
 手动子命令（供外部快捷键绑定）：`mouse-sidekey-rust volume` 进音量模式、
 `mouse-sidekey-rust menu` 唤出 radial-menu。
 
+## 待办
+
+- [ ] 光标周围视觉反馈：音量模式蓝色光圈，X1 静音绿色水波纹、X2 播放/暂停紫色水波纹
+  （尚未实现，规格与验收项见 `TODO.md`）。
+
 ## 不抢焦点（硬性要求）
 
 - 音量覆盖层是 `zwlr_layer_surface`，且显式设置
