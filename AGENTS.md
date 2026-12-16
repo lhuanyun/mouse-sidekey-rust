@@ -153,3 +153,8 @@ cd / && rm -rf /tmp/ms-src /tmp/ms-build
 - 工具：`kdotool`、`ydotool`、`wpctl`、`qdbus6`、`kscreen-doctor`
 - 设备默认路径：`/dev/input/by-id/usb-CX_METAWAY_M5-if01-event-mouse`
   （测试用 `MOUSE_SIDEKEY_DEVICE` 环境变量可临时指向 ydotool 虚拟设备）
+
+## CI 约定
+
+- 本仓库**没有配置 CI workflow**，不需要触发 CI，也不要额外创建 CI 配置。
+- 修改过程中不要等待 CI 或主动触发 CI；全部改动完成、清理完本机临时文件/构建残留即可收尾。确实需要等待或查询 CI（如果以后配置了）先征得用户确认。
