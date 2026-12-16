@@ -35,9 +35,17 @@
 滚轮是**两格组合**：相邻两格间隔 ≤ `GESTURE_WINDOW = 0.8s` 才成组。
 同向 → 音量 / radial-menu；反向 → Ctrl+W / Ctrl+T。单格、超时、三格以上都不触发。
 Ctrl 键直接发给当前焦点窗口，**不切换焦点**；指针可以一直放在桌面上。
-**一次手势触发后 300ms 抑制期**（`PAIR_SUPPRESS_MS`）：同一串快速滚轮（≥3 格）的剩余格会被丢弃，
+**一次手势触发后 600ms 抑制期**（`PAIR_SUPPRESS_MS`）：同一串快速滚轮（≥3 格）的剩余格会被丢弃，
 不能立刻再凑成第二组 —— 修复「下下」唤出 radial-menu 后余量又来一次「下下」，
 radial-menu 单实例把它当成第二次 `show` 切换显示、刚弹出的菜单一闪而消失的问题。
+
+**radial-menu 显示期间 / 收起后 800ms 余量抑制**（`MENU_CLOSE_GRACE_MS`）：
+radial-menu 是 layer surface，`kdotool` 看光标下仍是 plasmashell 桌面，若不额外屏蔽，
+在菜单里滚 SnCoQ 的同一串物理滚轮会被本程序同步解读成桌面手势，刚触发 Snipaste 截图
+又会把 radial-menu 拉起来盖在截图上。radial-menu 现在在可见时写
+`$XDG_RUNTIME_DIR/radial-menu-rs.sock.visible`（内容为 pid）、收起时删除；本程序校验
+pid 与进程名后，在菜单可见和收起后的余量窗口内完全忽略滚轮与侧键。
+Snipaste 截图界面的窗口 class 是 `Snipaste`（非桌面），也会被常规桌面门控直接忽略。
 
 手动子命令（供外部快捷键绑定）：`mouse-sidekey-rust volume` 进音量模式、
 `mouse-sidekey-rust menu` 唤出 radial-menu。

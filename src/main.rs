@@ -79,7 +79,14 @@ const GESTURE_WINDOW: f64 = 0.8;
 /// 同一串快速滚轮（一次爆发 ≥3 格，或滚轮余量）的剩余格不能立刻再凑成第二组：
 /// 否则「下下」唤出 radial-menu 后紧接着又来一次「下下」，radial-menu 单实例会把它
 /// 当成第二次 show 切换显示，把刚弹出的菜单立刻收起（一闪而消失）。
-const PAIR_SUPPRESS_MS: u64 = 300;
+const PAIR_SUPPRESS_MS: u64 = 600;
+/// radial-menu 可见标记（默认 /run/user/<uid>/radial-menu-rs.sock.visible，
+/// 与 radial-menu 的 socket 同目录；RADIAL_SOCKET 可覆盖 socket 名）。
+const RADIAL_SOCKET_NAME: &str = "radial-menu-rs.sock";
+/// radial-menu 收起后的余量抑制窗口（毫秒）。菜单收起后它还要等 action_delay
+/// 才发送 ydotool 热键（如 Snipaste 截图）；这段时间以及同一串快速滚轮的余量
+/// 都不能被本程序再次解读成桌面手势，否则会把菜单又拉起来盖在截图上。
+const MENU_CLOSE_GRACE_MS: u64 = 800;
 /// REL_WHEEL 的事件码（evdev）。
 const REL_WHEEL: u16 = 8;
 
@@ -98,6 +105,48 @@ const SCREEN_CACHE_SEC: f64 = 60.0;
 /// wl_pointer 原始 axis 每格滚轮的增量（实测：KWin 发出的 axis 每格 15.0，
 /// 与同格的 axis_discrete=±1 并存；离散缺席时的兜底累计按此校准）
 const AXIS_PER_NOTCH: f64 = 15.0;
+
+// ── radial-menu 可见状态（状态标记文件）─────────────────────────────────
+
+fn runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+fn menu_marker_path() -> PathBuf {
+    let name = std::env::var("RADIAL_SOCKET").unwrap_or_else(|_| RADIAL_SOCKET_NAME.to_string());
+    runtime_dir().join(format!("{name}.visible"))
+}
+
+/// 解析可见标记文件里的 pid（第一行）。
+fn parse_marker_pid(text: &str) -> Option<i32> {
+    text.lines()
+        .next()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|p| *p > 0)
+}
+
+/// 标记文件存在、pid 存活且进程名确实是 radial-menu 才算菜单可见
+/// （避免异常退出留下的陈旧标记永久屏蔽滚轮）。
+fn marker_is_active(path: &std::path::Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(pid) = parse_marker_pid(&text) else {
+        return false;
+    };
+    match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
+        Ok(comm) => comm.trim() == "radial-menu",
+        Err(_) => false,
+    }
+}
+
+fn radial_menu_visible() -> bool {
+    marker_is_active(&menu_marker_path())
+}
 
 // ── 纯逻辑：菜单圆心 / 移动判定 / 滚轮折算 ───────────────────────────────
 
@@ -2032,6 +2081,8 @@ struct Daemon {
     last_dir: Option<(i32, Instant)>,
     /// 组合手势刚触发后的抑制截止时刻（见 `PAIR_SUPPRESS_MS`）。
     wheel_suppress_until: Option<Instant>,
+    /// radial-menu 最近一次被观测到可见的时刻（供收起后的余量抑制窗口）。
+    menu_last_seen: Option<Instant>,
 }
 
 impl Daemon {
@@ -2163,6 +2214,11 @@ impl Daemon {
     }
 
     fn on_button(&mut self, code: u16) {
+        // radial-menu 显示期间：侧键也忽略，避免菜单里按侧键干到桌面动作。
+        if radial_menu_visible() {
+            println!("侧键[{}] → 忽略（radial-menu 显示中）", btn_name(code));
+            return;
+        }
         // 桌面门控：只在桌面接管，非桌面保持原生行为。
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if desktop {
@@ -2199,6 +2255,26 @@ impl Daemon {
         }
     }
 
+    /// radial-menu 显示中或刚收起时抑制滚轮：菜单是 layer surface，
+    /// kdotool 仍把光标下识别成桌面；不屏蔽的话，菜单里选 SnCoQ 的滚轮
+    /// 也会被本程序同步解读成「上上/下下/上下/下上」，在刚进截图时又把
+    /// radial-menu 拉起来盖住截图。返回 true 表示这格滚轮应当丢弃。
+    fn menu_suppresses_wheel(&mut self, now: Instant) -> bool {
+        if radial_menu_visible() {
+            self.menu_last_seen = Some(now);
+            self.last_dir = None;
+            return true;
+        }
+        if let Some(t) = self.menu_last_seen {
+            let grace = Duration::from_millis(MENU_CLOSE_GRACE_MS);
+            if now.duration_since(t) < grace {
+                self.wheel_suppress_until = Some(t + grace);
+            }
+            self.menu_last_seen = None;
+        }
+        false
+    }
+
     /// 滚轮组合手势：指针在桌面时，
     ///   先下滚一格再上滚一格（0.8s 内）→ 发送 Ctrl+W
     ///   先上滚一格再下滚一格（0.8s 内）→ 发送 Ctrl+T
@@ -2212,9 +2288,13 @@ impl Daemon {
         if self.overlay_active() {
             return;
         }
+        // radial-menu 可见标记：显示中/刚收起的一段窗口内完全忽略滚轮。
+        let t_now = Instant::now();
+        if self.menu_suppresses_wheel(t_now) {
+            return;
+        }
         // 组合手势刚触发后的抑制期：同一串滚轮的余量（以及菜单还没显示出来的空窗期）
         // 不能再凑成第二组去把刚唤出的菜单 toggle 掉。
-        let t_now = Instant::now();
         if pair_suppress_active(self.wheel_suppress_until, t_now) {
             self.last_dir = None;
             return;
@@ -2568,6 +2648,7 @@ fn main() {
                 last_poll: Instant::now() - Duration::from_secs(1),
                 last_dir: None,
                 wheel_suppress_until: None,
+                menu_last_seen: None,
             };
             daemon.run(rx);
         }
@@ -2720,6 +2801,16 @@ mod tests {
         assert_eq!(wheel_pair_action(Some(-1), 1, 0.1, 0.8), Some(WheelAction::CtrlT));
         // 0 值忽略
         assert_eq!(wheel_pair_action(Some(1), 0, 0.1, 0.8), None);
+    }
+
+    #[test]
+    fn marker_pid_parsing() {
+        assert_eq!(parse_marker_pid("1234\n"), Some(1234));
+        assert_eq!(parse_marker_pid(" 42 "), Some(42));
+        assert_eq!(parse_marker_pid("0\n"), None);
+        assert_eq!(parse_marker_pid("-5\n"), None);
+        assert_eq!(parse_marker_pid(""), None);
+        assert_eq!(parse_marker_pid("garbage\n"), None);
     }
 
     #[test]

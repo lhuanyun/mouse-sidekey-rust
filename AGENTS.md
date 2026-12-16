@@ -33,10 +33,17 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
   - **下上** → 发送 **Ctrl+W**（关标签）
   - **上下** → 发送 **Ctrl+T**（开标签）
   单格、三格以上、超时都不触发。Ctrl 键直接发给当前焦点窗口，不切换焦点。
-  **一次组合手势触发后 300ms 抑制期**（`PAIR_SUPPRESS_MS`，`wheel_suppress_until` /
+  **一次组合手势触发后 600ms 抑制期**（`PAIR_SUPPRESS_MS`，`wheel_suppress_until` /
   `pair_suppress_active` 单测锁定）：同一串快速滚轮（≥3 格）的剩余格会被丢弃，不能立刻再凑成
   第二组 —— 防止「下下」唤出 radial-menu 后余量又来一次「下下」，radial-menu 单实例把它
   当成第二次 `show` 切换显示，刚弹出的菜单一闪而消失。
+  **radial-menu 可见标记**：radial-menu 可见时写 `$XDG_RUNTIME_DIR/radial-menu-rs.sock.visible`
+  （内容 pid），收起时删；本程序校验 pid 与 `/proc/<pid>/comm == radial-menu` 后，在菜单
+  可见期间以及收起后 `MENU_CLOSE_GRACE_MS=800ms` 内完全忽略滚轮（`menu_suppresses_wheel`），
+  侧键在菜单可见时也忽略。原因：radial-menu 是 layer surface，`kdotool` 看光标下仍是
+  plasmashell 桌面，不屏蔽会把菜单里滚 SnCoQ 的同一串滚轮再解读成桌面手势，刚进
+  Snipaste 截图又把菜单拉起来盖住截图。Snipaste 截图窗口 class=`Snipaste`，本身会被
+  `is_desktop` 桌面门控拦掉。`RADIAL_SOCKET` 若改了 socket 名，标记名也跟着变。
 - **手动子命令**：`mouse-sidekey-rust volume` 进音量模式、`menu` 唤出 radial-menu
   （滚轮不再触发它们，留给外部快捷键绑定用）。
 - **X1 后退键 (275)**：指针在**桌面**时静音/取消静音：先读 `wpctl get-volume` 的
@@ -55,7 +62,7 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 
 常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`、
 `KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`、
-`PAIR_SUPPRESS_MS = 300`，有单测锁定
+`PAIR_SUPPRESS_MS = 600`、`MENU_CLOSE_GRACE_MS = 800`，有单测锁定
 （`button_actions`、`parse_wpctl_volume_variants`、`wheel_pair_actions`、
 `wheel_pair_suppress_after_trigger`）。
 
