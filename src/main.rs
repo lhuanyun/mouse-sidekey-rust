@@ -75,6 +75,11 @@ const PLAYPAUSE_BTN: u16 = BTN_FORWARD;
 const BTN_NAMES: [(u16, &str); 2] = [(BTN_BACK, "后退"), (BTN_FORWARD, "前进")];
 /// 滚轮手势窗口（秒）：相邻两格必须在这个时长内完成才算组合手势。
 const GESTURE_WINDOW: f64 = 0.8;
+/// 一次滚轮组合触发后，短暂忽略后续滚轮的窗口（毫秒）。
+/// 同一串快速滚轮（一次爆发 ≥3 格，或滚轮余量）的剩余格不能立刻再凑成第二组：
+/// 否则「下下」唤出 radial-menu 后紧接着又来一次「下下」，radial-menu 单实例会把它
+/// 当成第二次 show 切换显示，把刚弹出的菜单立刻收起（一闪而消失）。
+const PAIR_SUPPRESS_MS: u64 = 300;
 /// REL_WHEEL 的事件码（evdev）。
 const REL_WHEEL: u16 = 8;
 
@@ -123,6 +128,11 @@ enum WheelAction {
     CtrlW,
     /// 先上后下：发 Ctrl+T
     CtrlT,
+}
+
+/// 组合手势触发后的抑制期是否仍生效（纯逻辑，供单测锁定）。
+fn pair_suppress_active(until: Option<Instant>, now: Instant) -> bool {
+    matches!(until, Some(t) if now < t)
 }
 
 /// 两格滚轮判定：相邻两格间隔在 window 内才成组。
@@ -2020,6 +2030,8 @@ struct Daemon {
     last_poll: Instant,
     /// 上一格的方向与时间（用于组合手势判定）。
     last_dir: Option<(i32, Instant)>,
+    /// 组合手势刚触发后的抑制截止时刻（见 `PAIR_SUPPRESS_MS`）。
+    wheel_suppress_until: Option<Instant>,
 }
 
 impl Daemon {
@@ -2200,6 +2212,14 @@ impl Daemon {
         if self.overlay_active() {
             return;
         }
+        // 组合手势刚触发后的抑制期：同一串滚轮的余量（以及菜单还没显示出来的空窗期）
+        // 不能再凑成第二组去把刚唤出的菜单 toggle 掉。
+        let t_now = Instant::now();
+        if pair_suppress_active(self.wheel_suppress_until, t_now) {
+            self.last_dir = None;
+            return;
+        }
+        self.wheel_suppress_until = None;
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
         if !desktop {
             return;
@@ -2245,6 +2265,8 @@ impl Daemon {
                 }
             }
         }
+        // 一次手势只触发一次：进入短暂抑制期，避免同一串滚轮余量再凑成第二组
+        self.wheel_suppress_until = Some(now + Duration::from_millis(PAIR_SUPPRESS_MS));
     }
 
     fn run(&mut self, rx: std::sync::mpsc::Receiver<Input>) {
@@ -2545,6 +2567,7 @@ fn main() {
                 prev_active: None,
                 last_poll: Instant::now() - Duration::from_secs(1),
                 last_dir: None,
+                wheel_suppress_until: None,
             };
             daemon.run(rx);
         }
@@ -2697,6 +2720,22 @@ mod tests {
         assert_eq!(wheel_pair_action(Some(-1), 1, 0.1, 0.8), Some(WheelAction::CtrlT));
         // 0 值忽略
         assert_eq!(wheel_pair_action(Some(1), 0, 0.1, 0.8), None);
+    }
+
+    #[test]
+    fn wheel_pair_suppress_after_trigger() {
+        // 触发一次组合手势后进入抑制期：同一串滚轮的剩余格（以及菜单还没显示出来的空窗期）
+        // 不能再凑成第二组，否则会把刚唤出的菜单立刻 toggle 掉。
+        let t0 = Instant::now();
+        assert!(!pair_suppress_active(None, t0));
+        let until = t0 + Duration::from_millis(PAIR_SUPPRESS_MS);
+        assert!(pair_suppress_active(Some(until), t0));
+        assert!(pair_suppress_active(
+            Some(until),
+            t0 + Duration::from_millis(PAIR_SUPPRESS_MS - 1)
+        ));
+        assert!(!pair_suppress_active(Some(until), until));
+        assert!(PAIR_SUPPRESS_MS >= 200);
     }
 
     #[test]

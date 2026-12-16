@@ -33,6 +33,10 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
   - **下上** → 发送 **Ctrl+W**（关标签）
   - **上下** → 发送 **Ctrl+T**（开标签）
   单格、三格以上、超时都不触发。Ctrl 键直接发给当前焦点窗口，不切换焦点。
+  **一次组合手势触发后 300ms 抑制期**（`PAIR_SUPPRESS_MS`，`wheel_suppress_until` /
+  `pair_suppress_active` 单测锁定）：同一串快速滚轮（≥3 格）的剩余格会被丢弃，不能立刻再凑成
+  第二组 —— 防止「下下」唤出 radial-menu 后余量又来一次「下下」，radial-menu 单实例把它
+  当成第二次 `show` 切换显示，刚弹出的菜单一闪而消失。
 - **手动子命令**：`mouse-sidekey-rust volume` 进音量模式、`menu` 唤出 radial-menu
   （滚轮不再触发它们，留给外部快捷键绑定用）。
 - **X1 后退键 (275)**：指针在**桌面**时静音/取消静音：先读 `wpctl get-volume` 的
@@ -50,8 +54,10 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 - **音量模式中按侧键**：先结束音量覆盖层（SIGTERM，覆盖层捕获后 flush）再执行侧键动作。
 
 常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`、
-`KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`，有单测锁定
-（`button_actions`、`parse_wpctl_volume_variants`、`wheel_pair_actions`）。
+`KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`、
+`PAIR_SUPPRESS_MS = 300`，有单测锁定
+（`button_actions`、`parse_wpctl_volume_variants`、`wheel_pair_actions`、
+`wheel_pair_suppress_after_trigger`）。
 
 ## 视觉反馈实现（已完成，勿改回去）
 

@@ -35,6 +35,9 @@
 滚轮是**两格组合**：相邻两格间隔 ≤ `GESTURE_WINDOW = 0.8s` 才成组。
 同向 → 音量 / radial-menu；反向 → Ctrl+W / Ctrl+T。单格、超时、三格以上都不触发。
 Ctrl 键直接发给当前焦点窗口，**不切换焦点**；指针可以一直放在桌面上。
+**一次手势触发后 300ms 抑制期**（`PAIR_SUPPRESS_MS`）：同一串快速滚轮（≥3 格）的剩余格会被丢弃，
+不能立刻再凑成第二组 —— 修复「下下」唤出 radial-menu 后余量又来一次「下下」，
+radial-menu 单实例把它当成第二次 `show` 切换显示、刚弹出的菜单一闪而消失的问题。
 
 手动子命令（供外部快捷键绑定）：`mouse-sidekey-rust volume` 进音量模式、
 `mouse-sidekey-rust menu` 唤出 radial-menu。
