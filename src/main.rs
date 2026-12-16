@@ -36,6 +36,9 @@ use wayland_client::protocol::{
     wl_shm_pool, wl_surface,
 };
 
+mod render;
+use render::*;
+
 type WlBuffer = wl_buffer::WlBuffer;
 type WlCompositor = wl_compositor::WlCompositor;
 type WlOutput = wl_output::WlOutput;
@@ -269,36 +272,38 @@ fn volume_percent() -> Option<i32> {
     parse_wpctl_volume(&raw).map(|(pct, _)| pct)
 }
 
-fn show_text_osd(icon: &str, text: &str) {
-    let mut cmd = Command::new(QDBUS);
-    cmd.args([
-        "org.kde.plasmashell",
-        "/org/kde/osdService",
-        "org.kde.osdService.showText",
-        icon,
-        text,
-    ]);
-    spawn_detached(cmd);
+/// 读取默认输出当前是否静音（`wpctl get-volume` 的 `[MUTED]`）。
+fn read_mute_state() -> Option<(i32, bool)> {
+    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
+    parse_wpctl_volume(&raw)
 }
 
-/// 静音/取消静音，并在 OSD 上给出反馈。
-fn toggle_mute() {
-    if !run_ok(&[WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]) {
+/// 静音/取消静音：先读当前静音值，再明确设为相反状态（对齐 Windows 版），
+/// 返回状态卡片的文案（Mute / Unmute）；失败返回 None。
+fn toggle_mute() -> Option<SideCardKind> {
+    let before = read_mute_state();
+    let kind = match before {
+        Some((_, true)) => SideCardKind::Unmute,
+        _ => SideCardKind::Mute,
+    };
+    let ok = match before {
+        Some((_, muted)) => {
+            let target = if muted { "0" } else { "1" };
+            run_ok(&[WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", target])
+        }
+        None => run_ok(&[WPCTL, "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
+    };
+    if !ok {
         eprintln!("按键[静音] → wpctl set-mute 失败");
-        return;
+        return None;
     }
-    let raw = run_output(&[WPCTL, "get-volume", "@DEFAULT_AUDIO_SINK@"], 3000);
-    match parse_wpctl_volume(&raw) {
-        Some((pct, true)) => {
-            show_text_osd("audio-volume-muted", "已静音");
-            println!("按键[静音] → 已静音（{pct}%）");
-        }
-        Some((pct, false)) => {
-            show_volume_osd(pct);
-            println!("按键[静音] → 取消静音（{pct}%）");
-        }
-        None => eprintln!("按键[静音] → 读取音量失败"),
-    }
+    println!(
+        "按键[静音] → {}（muted_before={:?}，卡片 {}）",
+        if kind == SideCardKind::Unmute { "取消静音" } else { "已静音" },
+        before.map(|(_, m)| m),
+        kind.label()
+    );
+    Some(kind)
 }
 
 // ── MPRIS 播放控制 ────────────────────────────────────────────────────────
@@ -336,35 +341,55 @@ fn mpris_status(service: &str) -> Option<String> {
 }
 
 /// 播放/暂停：优先正在播放的播放器，其次已暂停的，都没有就取第一个。
-fn play_pause() {
+/// 先读播放状态再明确设为相反状态（对齐 Windows 版），返回状态卡片文案
+/// （Play / Pause / Play-Pause）；失败或没有播放器返回 None。
+fn play_pause() -> Option<SideCardKind> {
     let players = mpris_players();
     if players.is_empty() {
         println!("按键[暂停] → 没有可用的 MPRIS 播放器");
-        return;
+        return None;
     }
-    let mut target = players
-        .iter()
-        .find(|p| mpris_status(p).as_deref() == Some("Playing"))
-        .cloned();
+    let mut target: Option<(String, Option<String>)> = None;
+    for p in &players {
+        let st = mpris_status(p);
+        if st.as_deref() == Some("Playing") {
+            target = Some((p.clone(), st));
+            break;
+        }
+    }
     if target.is_none() {
-        target = players
-            .iter()
-            .find(|p| mpris_status(p).as_deref() == Some("Paused"))
-            .cloned();
+        for p in &players {
+            let st = mpris_status(p);
+            if st.as_deref() == Some("Paused") {
+                target = Some((p.clone(), st));
+                break;
+            }
+        }
     }
-    let Some(service) = target.or_else(|| players.first().cloned()) else {
-        return;
+    let (service, status) = target
+        .or_else(|| players.first().map(|p| (p.clone(), mpris_status(p))))
+        .unwrap();
+    let (method, kind) = match status.as_deref() {
+        Some("Playing") => ("Pause", SideCardKind::Pause),
+        Some("Paused") | Some("Stopped") => ("Play", SideCardKind::Play),
+        _ => ("PlayPause", SideCardKind::PlayPause),
     };
-    if run_ok(&[
+    let plugin_method = format!("org.mpris.MediaPlayer2.Player.{method}");
+    let ok = run_ok(&[
         QDBUS,
         &service,
         "/org/mpris/MediaPlayer2",
-        "org.mpris.MediaPlayer2.Player.PlayPause",
-    ]) {
-        println!("按键[暂停] → {service}");
-    } else {
-        eprintln!("按键[暂停] → 调用 {service} 失败");
+        &plugin_method,
+    ]);
+    if !ok {
+        eprintln!("按键[暂停] → 调用 {service}.{method} 失败");
+        return None;
     }
+    println!(
+        "按键[暂停] → {service}.{method}（status_before={status:?}，卡片 {}）",
+        kind.label()
+    );
+    Some(kind)
 }
 
 fn show_volume_osd(percent: i32) {
@@ -417,7 +442,7 @@ impl VolumeSession {
         Self::with_backend(
             Box::new(volume_percent),
             Box::new(set_volume_abs),
-            Box::new(show_volume_osd),
+            Box::new(|_| {}),
             Box::new(now_secs),
             0.1,
         )
@@ -476,6 +501,11 @@ impl VolumeSession {
         if self.pending != 0 && (self.clock)() - self.last_flush >= self.min_interval {
             self.flush();
         }
+    }
+
+    /// 立刻给卡片显示的百分比：当前值 + 尚未刷写的待定增量（钳制 0–100）。
+    fn display_pct(&self) -> Option<i32> {
+        self.current.map(|cur| (cur + self.pending).clamp(0, 100))
     }
 }
 
@@ -643,7 +673,222 @@ fn on_menu_button(source: &str, why: &str) {
     println!("{source} → 唤起 radial-menu（{why}）");
 }
 
-// ── 音量覆盖层（wl_pointer + layer-shell，不抢键盘焦点）──────────────────
+// ── 覆盖层渲染基础设施：wl_shm 双缓冲 + 脏矩形 ───────────────────────────
+
+struct ShmMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl ShmMap {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+struct ShmSlot {
+    buffer: WlBuffer,
+    pool: WlShmPool,
+    map: ShmMap,
+    released: bool,
+}
+
+/// 全屏 shm 双缓冲：只重绘并 damage 小块区域，整屏其余像素保持透明。
+struct FrameBuffers {
+    slots: Vec<ShmSlot>,
+    current: usize,
+    pixel_size: (u32, u32),
+    prev_dirty: Option<(i32, i32, i32, i32)>,
+}
+
+fn create_shm_slot<D>(
+    shm: &WlShm,
+    qh: &QueueHandle<D>,
+    w: u32,
+    h: u32,
+) -> Result<ShmSlot, Box<dyn Error + Send + Sync>>
+where
+    D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+{
+    let size = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("缓冲区尺寸溢出")?;
+    let cname = CString::new("mouse-sidekey-rust")?;
+    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(Box::new(io::Error::last_os_error()));
+    }
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::ftruncate(file.as_raw_fd(), size as libc::off_t) } != 0 {
+        return Err(Box::new(io::Error::last_os_error()));
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return Err(Box::new(io::Error::last_os_error()));
+    }
+    let pool: WlShmPool = shm.create_pool(file.as_fd(), size as i32, qh, ());
+    let buffer: WlBuffer = pool.create_buffer(
+        0,
+        w as i32,
+        h as i32,
+        (w * 4) as i32,
+        wl_shm::Format::Argb8888,
+        qh,
+        (),
+    );
+    Ok(ShmSlot {
+        buffer,
+        pool,
+        map: ShmMap {
+            ptr: ptr as *mut u8,
+            len: size,
+        },
+        released: true,
+    })
+}
+
+impl FrameBuffers {
+    fn new<D>(
+        shm: &WlShm,
+        qh: &QueueHandle<D>,
+        w: u32,
+        h: u32,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>>
+    where
+        D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static,
+    {
+        let a = create_shm_slot(shm, qh, w, h)?;
+        let b = create_shm_slot(shm, qh, w, h)?;
+        Ok(Self {
+            slots: vec![a, b],
+            current: 0,
+            pixel_size: (w, h),
+            prev_dirty: None,
+        })
+    }
+
+    fn acquire_slot(&mut self) -> Option<usize> {
+        let n = self.slots.len();
+        for i in 0..n {
+            let idx = (self.current + i) % n;
+            if self.slots[idx].released {
+                self.current = (idx + 1) % n;
+                self.slots[idx].released = false;
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    fn mark_released(&mut self, buffer: &WlBuffer) {
+        for s in &mut self.slots {
+            if &s.buffer == buffer {
+                s.released = true;
+            }
+        }
+    }
+
+    fn destroy(mut self) {
+        for s in &mut self.slots {
+            s.buffer.destroy();
+            s.pool.destroy();
+        }
+        self.slots.clear();
+    }
+}
+
+/// 光标所在输出在全局逻辑坐标里的原点（单屏时一般是 0,0）。
+fn output_origin_for(outputs: &[(WlOutput, (i32, i32))], pt: (f64, f64)) -> (f64, f64) {
+    let mut best: Option<(i32, i32)> = None;
+    for (_, (ox, oy)) in outputs {
+        if pt.0 >= *ox as f64 && pt.1 >= *oy as f64 {
+            match best {
+                Some((bx, by)) if (*ox as i64 + *oy as i64) <= (bx as i64 + by as i64) => {}
+                _ => best = Some((*ox, *oy)),
+            }
+        }
+    }
+    best.or_else(|| outputs.first().map(|(_, o)| *o))
+        .map(|(x, y)| (x as f64, y as f64))
+        .unwrap_or((0.0, 0.0))
+}
+
+/// 光标所在屏幕的全局逻辑矩形 (left, top, right, bottom)。
+fn work_rect_for(rects: &[Rect], pt: (f64, f64)) -> (f32, f32, f32, f32) {
+    let hit = rects
+        .iter()
+        .find(|r| pt.0 >= r.x && pt.0 < r.x + r.w && pt.1 >= r.y && pt.1 < r.y + r.h)
+        .or_else(|| rects.first());
+    match hit {
+        Some(r) => (
+            r.x as f32,
+            r.y as f32,
+            (r.x + r.w) as f32,
+            (r.y + r.h) as f32,
+        ),
+        None => (0.0, 0.0, 1920.0, 1080.0),
+    }
+}
+
+/// 计算卡片在表面缓冲（像素坐标，已除以输出原点）里的左上角位置。
+fn card_tile_position(
+    pt: (f64, f64),
+    output_origin: (f64, f64),
+    work_global: (f32, f32, f32, f32),
+    scale: f32,
+    tile_w: i32,
+    tile_h: i32,
+) -> (i32, i32) {
+    let (ox, oy) = output_origin;
+    let pt_px = (
+        ((pt.0 - ox) * scale as f64).round() as f32,
+        ((pt.1 - oy) * scale as f64).round() as f32,
+    );
+    let work_px = (
+        ((work_global.0 as f64 - ox) * scale as f64) as f32,
+        ((work_global.1 as f64 - oy) * scale as f64) as f32,
+        ((work_global.2 as f64 - ox) * scale as f64) as f32,
+        ((work_global.3 as f64 - oy) * scale as f64) as f32,
+    );
+    let (x, y) = card_position(pt_px, scale, tile_w as f32, tile_h as f32, work_px);
+    (x.round() as i32, y.round() as i32)
+}
+
+/// 计算光圈/水波纹在表面缓冲里的左上角位置。
+fn halo_tile_position(
+    pt: (f64, f64),
+    output_origin: (f64, f64),
+    scale: f32,
+    tile_w: i32,
+    tile_h: i32,
+) -> (i32, i32) {
+    let (ox, oy) = output_origin;
+    let cx = (((pt.0 - ox) + 4.0) * scale as f64).round() as i32;
+    let cy = (((pt.1 - oy) + 6.0) * scale as f64).round() as i32;
+    (cx - tile_w / 2, cy - tile_h / 2)
+}
+
+// ── 音量覆盖层（wl_pointer + layer-shell + 光标周围光圈/卡片，不抢键盘焦点）──
 
 struct OverlayState {
     test_mode: bool,
@@ -663,11 +908,17 @@ struct OverlayState {
     pointer: Option<WlPointer>,
     surface: Option<WlSurface>,
     layer_surface: Option<ZwlrLayerSurfaceV1>,
-    buffer: Option<WlBuffer>,
-    pool: Option<WlShmPool>,
-    shm_file: Option<OwnedFd>,
-    buffer_size: (u32, u32),
     outputs: Vec<(WlOutput, (i32, i32))>,
+    scale: f32,
+
+    fb: Option<FrameBuffers>,
+    dirty: bool,
+    last_frame: Instant,
+    pulse_at: Instant,
+    card_pct: Option<i32>,
+    card_at: Option<Instant>,
+    card_cache: Option<(Option<i32>, f32, Canvas)>,
+    screen_cache: Option<ScreenCache>,
 
     frame_axis: f64,
     frame_discrete: i32,
@@ -681,6 +932,10 @@ impl OverlayState {
             "overlay[{}] {msg}",
             if self.test_mode { "test" } else { "volume" }
         );
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.scale.round().max(1.0)
     }
 
     fn exit(&mut self, reason: &str) {
@@ -710,6 +965,29 @@ impl OverlayState {
         (x, y)
     }
 
+    fn configure(&mut self, qh: &QueueHandle<Self>, width: u32, height: u32) {
+        let si = self.scale_factor();
+        let (Some(surface), Some(shm)) = (self.surface.clone(), self.shm.clone()) else {
+            return;
+        };
+        surface.set_buffer_scale(si.round().max(1.0) as i32);
+        let pw = ((width as f32) * si).round().max(1.0) as u32;
+        let ph = ((height as f32) * si).round().max(1.0) as u32;
+        if self.fb.as_ref().map(|f| f.pixel_size) == Some((pw, ph)) {
+            return;
+        }
+        if let Some(old) = self.fb.take() {
+            old.destroy();
+        }
+        match FrameBuffers::new(&shm, qh, pw, ph) {
+            Ok(fb) => {
+                self.fb = Some(fb);
+                self.dirty = true;
+            }
+            Err(e) => eprintln!("overlay: 创建画面缓冲区失败：{e}"),
+        }
+    }
+
     fn tick(&mut self) {
         if self.exited {
             return;
@@ -727,6 +1005,125 @@ impl OverlayState {
         }
         if let Some(s) = &mut self.session {
             s.flush_if_due();
+        }
+        // 视觉动画期间保持重绘；卡片淡出结束/脉冲衰减完再停。
+        if !self.test_mode && now.duration_since(self.pulse_at).as_secs_f32() < HALO_PULSE_SECS {
+            self.dirty = true;
+        }
+        if let Some(at) = self.card_at {
+            let el = now.duration_since(at).as_secs_f32();
+            if card_alpha(el, CARD_HOLD_SECS).is_none() {
+                self.card_at = None;
+                self.dirty = true;
+            } else if el > CARD_HOLD_SECS {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// 把当前光圈 + 音量卡片画进全屏 shm 缓冲（只重绘并 damage 涉及的小区域）。
+    fn render_due(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_frame) < Duration::from_millis(FRAME_MS) {
+            return;
+        }
+        if self.fb.is_none() {
+            return;
+        }
+        let s = self.scale_factor();
+        let pt = self.pointer_pos.or(self.origin).or_else(pointer_pos);
+
+        // ── 先准备好要合成的小块（避免与 fb 的借用冲突）──
+        let pulse_elapsed = now.duration_since(self.pulse_at).as_secs_f32();
+        let pulse = if self.test_mode {
+            1.0
+        } else {
+            halo_pulse(pulse_elapsed)
+        };
+        let mut halo: Option<(Canvas, i32, i32)> = None;
+        let mut card: Option<(Canvas, i32, i32, f32)> = None;
+
+        if let Some(pt) = pt {
+            let (ox, oy) = output_origin_for(&self.outputs, pt);
+            let halo_canvas = render_halo(pulse, 1.0, s, HaloColor::Volume);
+            let (hx, hy) = halo_tile_position(
+                pt,
+                (ox, oy),
+                s,
+                halo_canvas.w,
+                halo_canvas.h,
+            );
+            halo = Some((halo_canvas, hx, hy));
+
+            if let Some(at) = self.card_at {
+                let el = now.duration_since(at).as_secs_f32();
+                if let Some(alpha) = card_alpha(el, CARD_HOLD_SECS) {
+                    let need_render = match &self.card_cache {
+                        Some((p, sc, _)) => *p != self.card_pct || (*sc - s).abs() > 1e-3,
+                        None => true,
+                    };
+                    if need_render {
+                        let c = render_volume_card(self.card_pct, s);
+                        self.card_cache = Some((self.card_pct, s, c));
+                    }
+                    if let Some((_, _, c)) = &self.card_cache {
+                        let canvas = c.clone();
+                        let rects = screen_rects(&mut self.screen_cache);
+                        let work = work_rect_for(&rects, pt);
+                        let (cx, cy) = card_tile_position(
+                            pt,
+                            (ox, oy),
+                            work,
+                            s,
+                            canvas.w,
+                            canvas.h,
+                        );
+                        card = Some((canvas, cx, cy, alpha));
+                    }
+                }
+            }
+        }
+
+        let Some(fb) = self.fb.as_mut() else {
+            return;
+        };
+        let Some(slot_idx) = fb.acquire_slot() else {
+            return;
+        };
+        let (pw, ph) = fb.pixel_size;
+        let (pw_i, ph_i) = (pw as i32, ph as i32);
+        let mut new_dirty = None;
+        {
+            let dst = fb.slots[slot_idx].map.as_mut_slice();
+            if let Some(r) = fb.prev_dirty {
+                clear_rect(dst, pw_i, ph_i, r);
+                new_dirty = union_rect(new_dirty, r);
+            }
+            if let Some((canvas, x, y)) = &halo {
+                blit_tile(dst, pw_i, ph_i, canvas, *x, *y, 1.0);
+                new_dirty = union_rect(new_dirty, (*x, *y, canvas.w, canvas.h));
+            }
+            if let Some((canvas, x, y, alpha)) = &card {
+                blit_tile(dst, pw_i, ph_i, canvas, *x, *y, *alpha);
+                new_dirty = union_rect(new_dirty, (*x, *y, canvas.w, canvas.h));
+            }
+        }
+        if let (Some(surface), Some(d)) = (self.surface.clone(), new_dirty) {
+            let buf = fb.slots[slot_idx].buffer.clone();
+            surface.attach(Some(&buf), 0, 0);
+            // 只 damage 发生变化的区域，避免整屏上传。
+            surface.damage_buffer(d.0, d.1, d.2, d.3);
+            surface.commit();
+            fb.prev_dirty = Some(d);
+            self.last_frame = now;
+            self.dirty = false;
+        } else {
+            fb.prev_dirty = None;
+            self.last_frame = now;
+            self.dirty = false;
         }
     }
 
@@ -748,7 +1145,12 @@ impl OverlayState {
                 for step in &steps {
                     s.add(step * VOLUME_STEP);
                 }
+                self.card_pct = s.display_pct();
             }
+            // 每格滚轮触发一次光圈脉冲并刷新音量卡片。
+            self.pulse_at = now;
+            self.card_at = Some(now);
+            self.dirty = true;
         }
         // 每次滚轮重新锚定原点：滚动时的手的漂移不累计为退出位移。
         if let Some(p) = self.pointer_pos {
@@ -756,75 +1158,6 @@ impl OverlayState {
             self.follow_until = self.follow_until.max(now + Duration::from_millis(300));
         }
     }
-
-    fn ensure_buffer(&mut self, qh: &QueueHandle<Self>, width: u32, height: u32) {
-        if width == 0 || height == 0 {
-            return;
-        }
-        if self.buffer.is_some() && self.buffer_size == (width, height) {
-            return;
-        }
-        if let Some(b) = self.buffer.take() {
-            b.destroy();
-        }
-        if let Some(p) = self.pool.take() {
-            p.destroy();
-        }
-        let (Some(shm), Some(surface), Some(comp)) = (
-            self.shm.clone(),
-            self.surface.clone(),
-            self.compositor.clone(),
-        ) else {
-            return;
-        };
-        match make_shm_buffer(&shm, qh, width, height) {
-            Ok((buf, pool, file)) => {
-                let region: WlRegion = comp.create_region(qh, ());
-                region.add(0, 0, width as i32, height as i32);
-                surface.set_input_region(Some(&region));
-                region.destroy();
-                surface.attach(Some(&buf), 0, 0);
-                self.buffer = Some(buf);
-                self.pool = Some(pool);
-                self.shm_file = Some(file);
-                self.buffer_size = (width, height);
-                surface.commit();
-            }
-            Err(e) => eprintln!("overlay: 创建画面缓冲区失败：{e}"),
-        }
-    }
-}
-
-fn make_shm_buffer(
-    shm: &WlShm,
-    qh: &QueueHandle<OverlayState>,
-    w: u32,
-    h: u32,
-) -> Result<(WlBuffer, WlShmPool, OwnedFd), Box<dyn Error + Send + Sync>> {
-    let size = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("缓冲区尺寸溢出")?;
-    let cname = CString::new("mouse-sidekey-rust")?;
-    let fd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(Box::new(io::Error::last_os_error()));
-    }
-    let file = unsafe { OwnedFd::from_raw_fd(fd) };
-    if unsafe { libc::ftruncate(file.as_raw_fd(), size as libc::off_t) } != 0 {
-        return Err(Box::new(io::Error::last_os_error()));
-    }
-    let pool: WlShmPool = shm.create_pool(file.as_fd(), size as i32, qh, ());
-    let buffer: WlBuffer = pool.create_buffer(
-        0,
-        w as i32,
-        h as i32,
-        (w * 4) as i32,
-        wl_shm::Format::Argb8888,
-        qh,
-        (),
-    );
-    Ok((buffer, pool, file))
 }
 
 impl Dispatch<WlRegistry, ()> for OverlayState {
@@ -902,6 +1235,7 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                 state.pointer_pos = Some(p);
                 if state.origin.is_none() {
                     state.origin = Some(p);
+                    state.dirty = true;
                     if state.test_mode {
                         state.log(&format!("motion-enter ({:.0},{:.0})", p.0, p.1));
                     }
@@ -917,11 +1251,13 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                 let now = Instant::now();
                 if state.origin.is_none() {
                     state.origin = Some(p);
+                    state.dirty = true;
                     return;
                 }
                 if now < state.follow_until {
                     // 适应窗口：原点跟随手部落位，只更新不判退出。
                     state.origin = Some(p);
+                    state.dirty = true;
                     return;
                 }
                 if moved_beyond(state.origin.unwrap(), p, VOLUME_EXIT_MOVE) {
@@ -932,6 +1268,9 @@ impl Dispatch<WlPointer, ()> for OverlayState {
                         ));
                     }
                     state.exit("鼠标移动");
+                } else {
+                    state.origin = Some(p);
+                    state.dirty = true;
                 }
             }
             E::Button { button, .. } => {
@@ -974,14 +1313,18 @@ impl Dispatch<WlOutput, ()> for OverlayState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Geometry { x, y, .. } = event {
-            if let Some(e) = state
-                .outputs
-                .iter_mut()
-                .find(|(o, _)| o == proxy)
-            {
-                e.1 = (x, y);
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                if let Some(e) = state.outputs.iter_mut().find(|(o, _)| o == proxy) {
+                    e.1 = (x, y);
+                }
             }
+            wl_output::Event::Scale { factor } => {
+                if factor > 0 {
+                    state.scale = state.scale.max(factor as f32);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1002,7 +1345,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for OverlayState {
                 height,
             } => {
                 proxy.ack_configure(serial);
-                state.ensure_buffer(qh, width, height);
+                state.configure(qh, width, height);
             }
             layer_surface::Event::Closed => state.exit("窗口关闭"),
             _ => {}
@@ -1010,10 +1353,27 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for OverlayState {
     }
 }
 
+impl Dispatch<WlBuffer, ()> for OverlayState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(fb) = &mut state.fb {
+                fb.mark_released(proxy);
+            }
+        }
+    }
+}
+
 macro_rules! empty_dispatch {
-    ($ty:ty) => {
-        impl Dispatch<$ty, ()> for OverlayState {
-                    fn event(
+    ($state:ty, $ty:ty) => {
+        impl Dispatch<$ty, ()> for $state {
+            fn event(
                 _state: &mut Self,
                 _proxy: &$ty,
                 _event: <$ty as wayland_client::Proxy>::Event,
@@ -1026,26 +1386,37 @@ macro_rules! empty_dispatch {
     };
 }
 
-empty_dispatch!(WlCompositor);
-empty_dispatch!(WlShm);
-empty_dispatch!(WlShmPool);
-empty_dispatch!(WlRegion);
-empty_dispatch!(WlSurface);
-empty_dispatch!(WlBuffer);
-empty_dispatch!(ZwlrLayerShellV1);
+empty_dispatch!(OverlayState, WlCompositor);
+empty_dispatch!(OverlayState, WlShm);
+empty_dispatch!(OverlayState, WlShmPool);
+empty_dispatch!(OverlayState, WlRegion);
+empty_dispatch!(OverlayState, WlSurface);
+empty_dispatch!(OverlayState, ZwlrLayerShellV1);
 
 fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>) -> i32 {
+    install_signal_handlers();
     let origin = origin_xy.or_else(pointer_pos);
+    let session = if test_mode {
+        None
+    } else {
+        Some(VolumeSession::new())
+    };
+    let init_pct = session.as_ref().and_then(|s| s.display_pct());
+    let now = Instant::now();
     let mut state = OverlayState {
         test_mode,
-        started: Instant::now(),
-        last_activity: Instant::now(),
+        started: now,
+        last_activity: now,
         origin,
-        follow_until: Instant::now() + Duration::from_secs_f64(MOVE_SETTLE_SECONDS),
+        follow_until: now + Duration::from_secs_f64(MOVE_SETTLE_SECONDS),
         pointer_pos: None,
         exited: false,
         reason: String::new(),
-        max_seconds: if test_mode { test_seconds } else { OVERLAY_MAX_SECONDS },
+        max_seconds: if test_mode {
+            test_seconds
+        } else {
+            OVERLAY_MAX_SECONDS
+        },
         idle_seconds: if test_mode { None } else { Some(VOLUME_TIMEOUT) },
         compositor: None,
         shm: None,
@@ -1053,15 +1424,20 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
         pointer: None,
         surface: None,
         layer_surface: None,
-        buffer: None,
-        pool: None,
-        shm_file: None,
-        buffer_size: (0, 0),
         outputs: Vec::new(),
+        scale: 1.0,
+        fb: None,
+        dirty: true,
+        last_frame: now - Duration::from_secs(1),
+        pulse_at: now,
+        card_pct: init_pct,
+        card_at: if test_mode { None } else { Some(now) },
+        card_cache: None,
+        screen_cache: None,
         frame_axis: 0.0,
         frame_discrete: 0,
         axis_acc: 0.0,
-        session: if test_mode { None } else { Some(VolumeSession::new()) },
+        session,
     };
 
     let conn = match Connection::connect_to_env() {
@@ -1078,6 +1454,8 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
         eprintln!("overlay: 注册表 roundtrip 失败：{e:?}");
         return 1;
     }
+    // 再 roundtrip 一次，收齐刚绑定的 wl_output 的 geometry / scale 事件。
+    let _ = queue.roundtrip(&mut state);
     let _ = &registry;
     let (Some(comp), Some(layer_shell)) = (state.compositor.clone(), state.layer_shell.clone())
     else {
@@ -1109,23 +1487,18 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
     state.layer_surface = Some(layer.clone());
     surface.commit(); // 初始空提交，等待 configure
 
-    if !test_mode {
-        if let Some(s) = &state.session {
-            if let Some(cur) = s.current {
-                show_volume_osd(cur);
-            }
-        }
-    }
     state.started = Instant::now();
     state.last_activity = state.started;
     state.follow_until = state.started + Duration::from_secs_f64(MOVE_SETTLE_SECONDS);
+    state.pulse_at = state.started;
+    state.card_at = if test_mode { None } else { Some(state.started) };
     state.log(&format!(
         "start max={:.0}s {}",
         state.max_seconds,
         if test_mode { "test" } else { "volume" }
     ));
 
-    while !state.exited {
+    while !state.exited && !STOP.load(Ordering::SeqCst) {
         state.tick();
         if state.exited {
             break;
@@ -1138,6 +1511,11 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
             eprintln!("overlay: dispatch 失败：{e:?}");
             break;
         }
+        state.render_due();
+        if let Err(e) = queue.flush() {
+            eprintln!("overlay: flush 失败：{e:?}");
+            break;
+        }
         let Some(guard) = conn.prepare_read() else {
             thread::sleep(Duration::from_millis(10));
             continue;
@@ -1147,7 +1525,7 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
             events: libc::POLLIN,
             revents: 0,
         };
-        let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+        let r = unsafe { libc::poll(&mut pfd, 1, 16) };
         if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
             if let Err(e) = guard.read() {
                 eprintln!("overlay: 读取事件失败：{e:?}");
@@ -1157,10 +1535,375 @@ fn run_overlay(test_mode: bool, test_seconds: f64, origin_xy: Option<(f64, f64)>
             drop(guard);
         }
     }
+    if let Some(s) = &mut state.session {
+        s.flush();
+    }
+    if STOP.load(Ordering::SeqCst) && !state.exited {
+        state.exit("信号");
+    }
+    if let Some(fb) = state.fb.take() {
+        fb.destroy();
+    }
     if let Some(msg) = conn.protocol_error() {
         eprintln!("overlay: 协议错误：{msg:?}");
     }
     println!("overlay-exit reason={}", state.reason);
+    0
+}
+
+// ── 侧键一次性视觉反馈（水波纹 + 状态卡片，空输入区域点击穿透）───────────
+
+struct FlashState {
+    started: Instant,
+    pt: (f64, f64),
+    parent_work: Option<(f32, f32, f32, f32)>,
+    color: HaloColor,
+    card: SideCardKind,
+    card_canvas: Option<Canvas>,
+    scale: f32,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    layer_shell: Option<ZwlrLayerShellV1>,
+    surface: Option<WlSurface>,
+    layer_surface: Option<ZwlrLayerSurfaceV1>,
+    outputs: Vec<(WlOutput, (i32, i32))>,
+    fb: Option<FrameBuffers>,
+    dirty: bool,
+    last_frame: Instant,
+    exited: bool,
+    screen_cache: Option<ScreenCache>,
+}
+
+impl FlashState {
+    fn scale_factor(&self) -> f32 {
+        self.scale.round().max(1.0)
+    }
+
+    fn configure(&mut self, qh: &QueueHandle<Self>, width: u32, height: u32) {
+        let si = self.scale_factor();
+        let (Some(surface), Some(shm)) = (self.surface.clone(), self.shm.clone()) else {
+            return;
+        };
+        surface.set_buffer_scale(si.round().max(1.0) as i32);
+        let pw = ((width as f32) * si).round().max(1.0) as u32;
+        let ph = ((height as f32) * si).round().max(1.0) as u32;
+        if self.fb.as_ref().map(|f| f.pixel_size) == Some((pw, ph)) {
+            return;
+        }
+        if let Some(old) = self.fb.take() {
+            old.destroy();
+        }
+        match FrameBuffers::new(&shm, qh, pw, ph) {
+            Ok(fb) => {
+                self.fb = Some(fb);
+                self.dirty = true;
+            }
+            Err(e) => eprintln!("flash: 创建画面缓冲区失败：{e}"),
+        }
+        self.card_canvas = Some(render_side_card(self.card, si));
+    }
+
+    fn tick(&mut self) {
+        let elapsed = self.started.elapsed().as_secs_f32();
+        if elapsed >= SIDE_CARD_HOLD_SECS + CARD_FADE_SECS {
+            self.exited = true;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    fn render_due(&mut self) {
+        if !self.dirty || self.fb.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_frame) < Duration::from_millis(FRAME_MS) {
+            return;
+        }
+        let elapsed = self.started.elapsed().as_secs_f32();
+        let s = self.scale_factor();
+        let (ox, oy) = output_origin_for(&self.outputs, self.pt);
+
+        let mut tiles: Vec<(Canvas, i32, i32, f32)> = Vec::new();
+        if let Some(progress) = ripple_progress(elapsed) {
+            let ripple = render_ripple(progress, s, self.color);
+            let (x, y) =
+                halo_tile_position(self.pt, (ox, oy), s, ripple.w, ripple.h);
+            tiles.push((ripple, x, y, 1.0));
+        }
+        if let (Some(alpha), Some(card)) = (
+            card_alpha(elapsed, SIDE_CARD_HOLD_SECS),
+            self.card_canvas.clone(),
+        ) {
+            let work = match self.parent_work {
+                Some(w) => w,
+                None => {
+                    let rects = screen_rects(&mut self.screen_cache);
+                    work_rect_for(&rects, self.pt)
+                }
+            };
+            let (x, y) = card_tile_position(self.pt, (ox, oy), work, s, card.w, card.h);
+            tiles.push((card, x, y, alpha));
+        }
+
+        let Some(fb) = self.fb.as_mut() else {
+            return;
+        };
+        let Some(slot_idx) = fb.acquire_slot() else {
+            return;
+        };
+        let (pw, ph) = fb.pixel_size;
+        let (pw_i, ph_i) = (pw as i32, ph as i32);
+        let mut new_dirty = None;
+        {
+            let dst = fb.slots[slot_idx].map.as_mut_slice();
+            if let Some(r) = fb.prev_dirty {
+                clear_rect(dst, pw_i, ph_i, r);
+                new_dirty = union_rect(new_dirty, r);
+            }
+            for (canvas, x, y, alpha) in &tiles {
+                blit_tile(dst, pw_i, ph_i, canvas, *x, *y, *alpha);
+                new_dirty = union_rect(new_dirty, (*x, *y, canvas.w, canvas.h));
+            }
+        }
+        if let Some(surface) = self.surface.clone() {
+            let buf = fb.slots[slot_idx].buffer.clone();
+            surface.attach(Some(&buf), 0, 0);
+            if let Some(d) = new_dirty {
+                surface.damage_buffer(d.0, d.1, d.2, d.3);
+            }
+            surface.commit();
+            fb.prev_dirty = new_dirty;
+        }
+        self.last_frame = now;
+        self.dirty = false;
+    }
+}
+
+impl Dispatch<WlRegistry, ()> for FlashState {
+    fn event(
+        state: &mut Self,
+        registry: &WlRegistry,
+        event: wl_registry::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor =
+                        Some(registry.bind::<WlCompositor, _, _>(name, version.min(4), qh, ()));
+                }
+                "wl_shm" => {
+                    state.shm = Some(registry.bind::<WlShm, _, _>(name, 1, qh, ()));
+                }
+                "wl_output" => {
+                    let out = registry.bind::<WlOutput, _, _>(name, version.min(2), qh, ());
+                    state.outputs.push((out, (0, 0)));
+                }
+                "zwlr_layer_shell_v1" => {
+                    state.layer_shell =
+                        Some(registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(5), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Dispatch<WlOutput, ()> for FlashState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlOutput,
+        event: wl_output::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                if let Some(e) = state.outputs.iter_mut().find(|(o, _)| o == proxy) {
+                    e.1 = (x, y);
+                }
+            }
+            wl_output::Event::Scale { factor } => {
+                if factor > 0 {
+                    state.scale = state.scale.max(factor as f32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, ()> for FlashState {
+    fn event(
+        state: &mut Self,
+        proxy: &ZwlrLayerSurfaceV1,
+        event: layer_surface::Event,
+        _data: &(),
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            layer_surface::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                proxy.ack_configure(serial);
+                state.configure(qh, width, height);
+            }
+            layer_surface::Event::Closed => state.exited = true,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlBuffer, ()> for FlashState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlBuffer,
+        event: wl_buffer::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            if let Some(fb) = &mut state.fb {
+                fb.mark_released(proxy);
+            }
+        }
+    }
+}
+
+empty_dispatch!(FlashState, WlCompositor);
+empty_dispatch!(FlashState, WlShm);
+empty_dispatch!(FlashState, WlShmPool);
+empty_dispatch!(FlashState, WlRegion);
+empty_dispatch!(FlashState, WlSurface);
+empty_dispatch!(FlashState, ZwlrLayerShellV1);
+
+fn run_flash(
+    color: HaloColor,
+    card: SideCardKind,
+    pt: (f64, f64),
+    work: Option<(f32, f32, f32, f32)>,
+) -> i32 {
+    let now = Instant::now();
+    let mut state = FlashState {
+        started: now,
+        pt,
+        parent_work: work,
+        color,
+        card,
+        card_canvas: None,
+        scale: 1.0,
+        compositor: None,
+        shm: None,
+        layer_shell: None,
+        surface: None,
+        layer_surface: None,
+        outputs: Vec::new(),
+        fb: None,
+        dirty: true,
+        last_frame: now - Duration::from_secs(1),
+        exited: false,
+        screen_cache: None,
+    };
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("flash: 连接 Wayland 失败：{e:?}");
+            return 1;
+        }
+    };
+    let mut queue = conn.new_event_queue();
+    let qh = queue.handle();
+    let registry = conn.display().get_registry(&qh, ());
+    if let Err(e) = queue.roundtrip(&mut state) {
+        eprintln!("flash: 注册表 roundtrip 失败：{e:?}");
+        return 1;
+    }
+    let _ = queue.roundtrip(&mut state);
+    let _ = &registry;
+    let (Some(comp), Some(layer_shell)) = (state.compositor.clone(), state.layer_shell.clone())
+    else {
+        eprintln!("flash: 缺少 wl_compositor 或 zwlr_layer_shell_v1 全局对象");
+        return 1;
+    };
+    let surface: WlSurface = comp.create_surface(&qh, ());
+    // 空输入区域 = 完全点击穿透，不吞鼠标事件。
+    let empty: WlRegion = comp.create_region(&qh, ());
+    surface.set_input_region(Some(&empty));
+    empty.destroy();
+    let layer: ZwlrLayerSurfaceV1 = layer_shell.get_layer_surface(
+        &surface,
+        None,
+        wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer::Overlay,
+        "mouse-sidekey-flash".to_string(),
+        &qh,
+        (),
+    );
+    layer.set_keyboard_interactivity(layer_surface::KeyboardInteractivity::None);
+    layer.set_layer(wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Layer::Overlay);
+    layer.set_exclusive_zone(-1);
+    layer.set_anchor(
+        layer_surface::Anchor::Top
+            | layer_surface::Anchor::Bottom
+            | layer_surface::Anchor::Left
+            | layer_surface::Anchor::Right,
+    );
+    layer.set_size(0, 0);
+    state.surface = Some(surface.clone());
+    state.layer_surface = Some(layer.clone());
+    surface.commit();
+    state.started = Instant::now();
+
+    while !state.exited && !STOP.load(Ordering::SeqCst) {
+        if let Err(e) = queue.flush() {
+            eprintln!("flash: flush 失败：{e:?}");
+            break;
+        }
+        if let Err(e) = queue.dispatch_pending(&mut state) {
+            eprintln!("flash: dispatch 失败：{e:?}");
+            break;
+        }
+        state.tick();
+        state.render_due();
+        if let Err(e) = queue.flush() {
+            eprintln!("flash: flush 失败：{e:?}");
+            break;
+        }
+        let Some(guard) = conn.prepare_read() else {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        let mut pfd = libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, 10) };
+        if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            if let Err(e) = guard.read() {
+                eprintln!("flash: 读取事件失败：{e:?}");
+                break;
+            }
+        } else {
+            drop(guard);
+        }
+    }
+    if let Some(fb) = state.fb.take() {
+        fb.destroy();
+    }
+    println!("flash-exit");
     0
 }
 
@@ -1372,6 +2115,41 @@ impl Daemon {
         }
     }
 
+    /// 启动一次性侧键视觉反馈子进程（水波纹 + 状态卡片；空输入区域点击穿透、不抢焦点）。
+    fn spawn_flash(&mut self, color: HaloColor, card: SideCardKind, pt: (f64, f64)) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mouse-sidekey-rust"));
+        let mut cmd = Command::new(exe);
+        let color_arg = match color {
+            HaloColor::Mute => "mute",
+            _ => "play",
+        };
+        cmd.arg("flash")
+            .args(["--color", color_arg])
+            .args(["--card", card.label()])
+            .args(["--x", &pt.0.to_string(), "--y", &pt.1.to_string()]);
+        // 把光标所在屏幕的全局逻辑工作区传给子进程，省掉它再调一次 kscreen-doctor。
+        let rects = screen_rects(&mut self.cache);
+        let work = work_rect_for(&rects, pt);
+        cmd.args([
+            "--work",
+            &format!("{},{},{},{}", work.0, work.1, work.2, work.3),
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for k in PROXY_VARS {
+            cmd.env_remove(k);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => eprintln!("侧键动画：启动失败：{e}"),
+        }
+    }
+
     fn on_button(&mut self, code: u16) {
         // 桌面门控：只在桌面接管，非桌面保持原生行为。
         let (desktop, why, win_id) = is_desktop(&mut self.cache);
@@ -1384,9 +2162,27 @@ impl Daemon {
             println!("侧键[{}] → 忽略（非桌面：{why}）", btn_name(code));
             return;
         }
+        // 音量模式中按侧键：先退出音量模式（结束覆盖层并刷写待定音量），再照常执行动作。
+        if self.overlay_active() {
+            self.terminate_overlay();
+            println!("音量模式：侧键退出音量模式");
+        }
+        let pt = pointer_pos();
         match code {
-            MUTE_BTN => toggle_mute(),
-            PLAYPAUSE_BTN => play_pause(),
+            MUTE_BTN => {
+                if let Some(kind) = toggle_mute() {
+                    if let Some(pt) = pt {
+                        self.spawn_flash(HaloColor::Mute, kind, pt);
+                    }
+                }
+            }
+            PLAYPAUSE_BTN => {
+                if let Some(kind) = play_pause() {
+                    if let Some(pt) = pt {
+                        self.spawn_flash(HaloColor::PlayPause, kind, pt);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1667,6 +2463,61 @@ fn run_selftest(volume_roundtrip: bool) -> i32 {
         }
     }
 
+    // 视觉反馈：时序、文案、配色、渲染输出（纯逻辑，无需 Wayland/桌面）
+    check(
+        "render-timing",
+        halo_pulse(0.0) == 1.0
+            && halo_pulse(HALO_PULSE_SECS) == 0.0
+            && ripple_progress(RIPPLE_TOTAL_SECS).is_none()
+            && card_alpha(CARD_HOLD_SECS + CARD_FADE_SECS, CARD_HOLD_SECS).is_none()
+            && card_alpha(0.0, SIDE_CARD_HOLD_SECS) == Some(1.0),
+        format!("pulse={HALO_PULSE_SECS}s ripple={RIPPLE_TOTAL_SECS}s hold={CARD_HOLD_SECS}+{CARD_FADE_SECS}s"),
+        &mut failures,
+    );
+    check(
+        "render-card-text",
+        volume_card_text(Some(42)) == "42%" && volume_card_text(None) == "--%",
+        volume_card_text(Some(42)),
+        &mut failures,
+    );
+    {
+        let v = HaloColor::Volume.palette().glow;
+        let m = HaloColor::Mute.palette().glow;
+        let p = HaloColor::PlayPause.palette().glow;
+        check(
+            "render-colors",
+            v.2 > v.0 && m.1 > m.0 && p.0 > p.1 && p.2 > p.1,
+            format!("volume={v:?} mute={m:?} play={p:?}"),
+            &mut failures,
+        );
+    }
+    {
+        let halo = render_halo(1.0, 1.0, 1.0, HaloColor::Volume);
+        let ripple = render_ripple(0.3, 1.0, HaloColor::Mute);
+        let card = render_volume_card(Some(40), 1.0);
+        let side = render_side_card(SideCardKind::Play, 1.0);
+        let peak = |c: &Canvas| c.px.chunks(4).map(|p| p[3]).max().unwrap_or(0);
+        check(
+            "render-tiles-alpha",
+            halo.w == 112 && peak(&halo) > 150 && peak(&ripple) > 80 && peak(&card) > 200 && peak(&side) > 200,
+            format!(
+                "halo={} ripple={} card={}x{} side={}",
+                peak(&halo),
+                peak(&ripple),
+                card.w,
+                card.h,
+                peak(&side)
+            ),
+            &mut failures,
+        );
+    }
+    check(
+        "render-font-mask",
+        render_text_mask("42%", 26, 100, 40).iter().any(|&v| v > 128),
+        render_text_mask("42%", 26, 100, 40).iter().filter(|&&v| v > 0).count().to_string(),
+        &mut failures,
+    );
+
     if failures.is_empty() {
         println!("selftest ALL PASS");
         0
@@ -1746,6 +2597,25 @@ fn main() {
             }
             std::process::exit(run_overlay(true, seconds, None));
         }
+        "flash" => {
+            // 内部子命令：侧键一次性水波纹 + 状态卡片
+            let get = |flag: &str| -> Option<String> {
+                argv.iter().position(|a| a == flag).and_then(|i| argv.get(i + 1)).cloned()
+            };
+            let color = get("--color")
+                .and_then(|s| HaloColor::parse(&s))
+                .unwrap_or(HaloColor::Mute);
+            let card = get("--card")
+                .and_then(|s| SideCardKind::parse(&s))
+                .unwrap_or(SideCardKind::Mute);
+            let x: f64 = get("--x").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let y: f64 = get("--y").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let work = get("--work").and_then(|s| {
+                let nums: Vec<f32> = s.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]))
+            });
+            std::process::exit(run_flash(color, card, (x, y), work));
+        }
         "check" => {
             let mut cache = None;
             let (desktop, why, _) = is_desktop(&mut cache);
@@ -1769,7 +2639,7 @@ fn main() {
         "selftest" => std::process::exit(run_selftest(false)),
         "selftest-volume" => std::process::exit(run_selftest(true)),
         _ => {
-            println!("未知模式：{mode}（可用：listen/check/center/menu/volume/volume-show/overlay/overlay-test/selftest/selftest-volume）");
+            println!("未知模式：{mode}（可用：listen/check/center/menu/volume/volume-show/overlay/overlay-test/flash/selftest/selftest-volume）");
         }
     }
 }

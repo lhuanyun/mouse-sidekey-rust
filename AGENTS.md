@@ -35,25 +35,53 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
   单格、三格以上、超时都不触发。Ctrl 键直接发给当前焦点窗口，不切换焦点。
 - **手动子命令**：`mouse-sidekey-rust volume` 进音量模式、`menu` 唤出 radial-menu
   （滚轮不再触发它们，留给外部快捷键绑定用）。
-- **X1 后退键 (275)**：指针在**桌面**时静音/取消静音（`wpctl` + OSD）
-- **X2 前进键 (276)**：指针在**桌面**时播放/暂停（MPRIS，优先 Playing 的播放器）
+- **X1 后退键 (275)**：指针在**桌面**时静音/取消静音：先读 `wpctl get-volume` 的
+  `[MUTED]` 再 `set-mute` 设为相反值，弹**绿色水波纹 + 状态卡片**（`Mute` / `Unmute`）
+- **X2 前进键 (276)**：指针在**桌面**时播放/暂停：优先 Playing 的 MPRIS 播放器，
+  先读 `PlaybackStatus` 再明确调 `Play` / `Pause`（读不到状态才 `PlayPause`），
+  弹**紫红色水波纹 + 状态卡片**（`Play` / `Pause` / `Play/Pause`）
 - **滚轮中键 (274)**：不接管，保持 KDE 桌面默认行为
 - 指针在应用窗口内：全部忽略，保持原生行为
+- **音量模式视觉反馈**：光标周围蓝色光圈（每格滚轮脉冲 0.32s）+ 光标上方实时音量卡片
+  （百分比 + 扬声器图标 + 蓝色进度条，立即显示目标百分比，停止滚动 0.85s 后 0.24s 淡出，
+  顶部空间不够自动翻到下方）；不再弹 KDE OSD。
+- **侧键视觉反馈**：由内部子命令 `flash` 子进程绘制水波纹（约 0.54s）+ 状态卡片
+  （保持 0.72s + 0.24s 淡出，约 0.96s 后退出）。
+- **音量模式中按侧键**：先结束音量覆盖层（SIGTERM，覆盖层捕获后 flush）再执行侧键动作。
 
 常量在 `src/main.rs`：`MUTE_BTN = 275`、`PLAYPAUSE_BTN = 276`、`REL_WHEEL = 8`、
 `KEY_LEFTCTRL = 29`、`KEY_W = 17`、`KEY_T = 20`、`GESTURE_WINDOW = 0.8`，有单测锁定
 （`button_actions`、`parse_wpctl_volume_variants`、`wheel_pair_actions`）。
 
-## 待办事项
+## 视觉反馈实现（已完成，勿改回去）
 
-- **光标周围视觉反馈（待实现，详见根目录 `TODO.md`）**：下次修改 Linux 版时补上
-  音量模式蓝色光圈、X1 静音绿色水波纹、X2 播放/暂停紫色水波纹（对齐 Windows 版视觉反馈；
-  具体配色、时长和验收项见 `TODO.md`）。只做视觉反馈，不改现有手势映射、桌面门控与约束。
+- 渲染逻辑在 `src/render.rs`（纯软件光栅化、逐像素 alpha、预乘 BGRA，输出即
+  `wl_shm::Format::Argb8888`）：`render_halo`、`render_ripple`、`render_volume_card`、
+  `render_side_card`、时序函数 `halo_pulse` / `ripple_progress` / `card_alpha`、
+  布局 `card_position`；配色 `HaloColor::{Volume,Mute,PlayPause}`，
+  状态文案 `SideCardKind::{Mute,Unmute,Play,Pause,PlayPause}`。
+- 文字由 `ab_glyph` 读系统字体（DejaVuSans-Bold → NotoSans-Bold → LiberationSans-Bold）
+  栅格化，无 GTK/Cairo 依赖；字体缺失时卡片仍渲染（仅无文字）。
+- 常量（与 Windows 版一致）：`HALO_SIZE=112`、`HALO_RADIUS=24`、`HALO_GLOW=12`、
+  `CARD_WIDTH=156`、`CARD_HEIGHT=62`、`SIDE_CARD_HEIGHT=54`、`CARD_PAD=12`、
+  `HALO_PULSE_SECS=0.32`、`RIPPLE_TOTAL_SECS=0.54`、`CARD_HOLD_SECS=0.85`、
+  `SIDE_CARD_HOLD_SECS=0.72`、`CARD_FADE_SECS=0.24`、`FRAME_MS=30`。
+- 音量覆盖层仍是全屏 `Overlay` layer surface，同时承担输入捕获与绘制：`wl_shm`
+  双缓冲（`FrameBuffers`，监听 `wl_buffer::Release`），每帧只重绘 + `damage_buffer`
+  前一帧脏矩形与当前光圈/卡片区域，其余保持透明。
+- `flash` 子进程：全屏 layer surface + **空输入 region（`set_input_region(Some(empty))`，
+  完全点击穿透）** + `keyboard_interactivity=None`，约 0.96s 自动退出；daemon 启动它时
+  传 `--x/--y/--work`（工作区来自 daemon 已缓存的 `kscreen-doctor` 结果，避免子进程再起）。
+- KDE OSD（`show_text_osd` 已删除；`VolumeSession::new()` 的 osd 回调为空操作，
+  `show_volume_osd` 只留给 `volume-show` 子命令）不要改回去弹 OSD。
+- `VolumeSession::display_pct()` 给出「当前值 + pending」的即时百分比供卡片显示；
+  实际 `wpctl` 刷写仍保持 100ms 合并，不要改成每格都 subprocess。
 
 ## 不可破坏的约束
 
 1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
 2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
+   `flash` 水波纹/卡片 surface 还必须保持**空输入区域**（点击穿透），不能给它输入区域。
 3. **ClickToFocus 焦点恢复（备用）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
    滚轮和侧键都不产生点击，实测零焦点事件；`restore_focus()` 保留作备用（当前无调用点）。
    若以后改回按键触发菜单/覆盖层，必须重新接上。
@@ -97,6 +125,7 @@ cp mouse-sidekey.sh /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh
 /home/lhuanyun/lhy_linuxapp/mouse-sidekey/mouse-sidekey.sh start
 
 # 5. 按改动范围实测：桌面滚轮组合 / X1 静音 / X2 播放暂停、应用内保持原生
+#    （视觉反馈可手动跑：mouse-sidekey-rust flash --color mute --card Unmute --x 1000 --y 500）
 
 # 6. 推送 + 同步文档副本 + 清理临时源码与构建缓存
 git add -A && git commit -m "..." && git push
@@ -109,9 +138,13 @@ cd / && rm -rf /tmp/ms-src /tmp/ms-build
 ## 已知限制
 
 - 侧键按下的那一下仍会到达当前窗口（被动监听固有限制）；桌面那下靠上述焦点恢复补救。
-- 音量模式期间的点击会被覆盖层吞掉并退出模式。
+- 音量模式期间的点击会被覆盖层吞掉并退出模式（`flash` 水波纹/卡片是点击穿透的）。
 - 只建一个 layer surface（输出由合成器决定），多屏坐标按 `wl_output` geometry 偏移换算。
 - 桌面判定依赖 `kdotool`：窗口 class 为 `plasmashell` 且几何 ≈ 屏幕逻辑尺寸。
+- 卡片按光标所在屏幕完整范围钳制（未扣 KDE 面板工作区）。
+- 分数缩放（本机 KDE 1.25x）：`wl_output` 只报整数 scale，动画按 1x 渲染后由合成器上采样。
+- 侧键 `flash` 每次触发都会新起一个短命子进程（Wayland 连接 + configure 约几十毫秒），
+  连续快速按会短暂重叠显示。
 
 ## 外部依赖
 

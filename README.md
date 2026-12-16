@@ -22,12 +22,12 @@
 
 | 键位 | 代码 | 桌面时 | 应用窗口内 |
 | --- | --- | --- | --- |
-| 滚轮 上上（0.8s 内） | `REL_WHEEL -1` ×2 | 音量模式（覆盖层接管滚轮调音量，弹 OSD） | 原生滚动 |
+| 滚轮 上上（0.8s 内） | `REL_WHEEL -1` ×2 | 音量模式（覆盖层接管滚轮调音量，光标周围蓝色光圈 + 音量卡片显示百分比） | 原生滚动 |
 | 滚轮 下下（0.8s 内） | `REL_WHEEL +1` ×2 | 唤出 `radial-menu`（不移动指针） | 原生滚动 |
 | 滚轮 下→上（0.8s 内） | `REL_WHEEL +1` 后 `-1` | 向当前焦点窗口发 **Ctrl+W** | 原生滚动 |
 | 滚轮 上→下（0.8s 内） | `REL_WHEEL -1` 后 `+1` | 向当前焦点窗口发 **Ctrl+T** | 原生滚动 |
-| 后退 X1 | 275 | 静音 / 取消静音（`wpctl` + OSD） | 原生后退 |
-| 前进 X2 | 276 | 播放 / 暂停（MPRIS，优先 Playing） | 原生前进 |
+| 后退 X1 | 275 | 静音 / 取消静音（先读 `wpctl` 静音值再翻转）+ 绿色水波纹 + 状态卡片 `Mute`/`Unmute` | 原生后退 |
+| 前进 X2 | 276 | 播放 / 暂停（MPRIS，优先 Playing，按状态设 Play/Pause）+ 紫红色水波纹 + 状态卡片 `Play`/`Pause`/`Play/Pause` | 原生前进 |
 | 滚轮中键 | 274 | 不接管，KDE 默认 | KDE 默认 |
 
 全部动作都只在指针位于 KDE 桌面时接管（入口统一桌面门控）。
@@ -39,10 +39,21 @@ Ctrl 键直接发给当前焦点窗口，**不切换焦点**；指针可以一�
 手动子命令（供外部快捷键绑定）：`mouse-sidekey-rust volume` 进音量模式、
 `mouse-sidekey-rust menu` 唤出 radial-menu。
 
-## 待办
+## 视觉反馈（动画）
 
-- [ ] 光标周围视觉反馈：音量模式蓝色光圈，X1 静音绿色水波纹、X2 播放/暂停紫色水波纹
-  （尚未实现，规格与验收项见 `TODO.md`）。
+对齐 Windows 版 `mouse-sidekey-rust-Windows`（配色/尺寸/时序）：
+
+- **音量模式**：光标周围蓝色光圈（`#50A0FF` 系），每格滚轮脉冲一次（0.32s 衰减）；
+  光标上方实时音量卡片（深色玻璃圆角 + 扬声器图标 + 大号百分比 + 蓝色进度条），
+  每格滚轮立即更新目标百分比（不等 100ms 合并刷写），停止滚动 0.85s 后 0.24s 淡出，
+  靠近屏幕顶部自动翻到光标下方并钳制在屏幕内；跟随光标移动（1 秒 + 每次滚轮 0.3 秒）。
+- **X1 静音/取消静音**：指针周围荡一圈亮绿色水波纹（约 0.54s 外扩淡出）+ 绿色状态卡片
+  `Mute`/`Unmute`（先读真实静音状态，再设相反值）。
+- **X2 播放/暂停**：紫红色水波纹 + 紫色状态卡片 `Play`/`Pause`/`Play/Pause`
+  （先读 MPRIS PlaybackStatus 再明确调 Play/Pause）。
+- KDE OSD 不再弹出（由光圈/卡片替代）；卡片保持 0.72s（侧键）/0.85s（音量）后淡出。
+- 渲染为纯软件光栅化（逐像素 alpha、预乘 BGRA），文字由 `ab_glyph` 加载系统字体
+  （DejaVu Sans Bold，缺失时回退 Noto/Liberation，再缺失则无文字）；不引入 GTK/Cairo。
 
 ## 不抢焦点（硬性要求）
 
@@ -75,6 +86,16 @@ Ctrl 键直接发给当前焦点窗口，**不切换焦点**；指针可以一�
 - 音量会话缓存当前值、100ms 合并刷写（与 Python 版同语义），退出时 flush 收尾。
 - 移动退出带落位跟随（进入后 1 秒 + 每次滚轮后 0.3 秒原点跟随），阈值 10px。
 - 覆盖层自带 15 秒上限，父进程 20 秒看门狗强杀；进程死亡时 KWin 自动回收 surface。
+- 音量覆盖层用一个全屏 `Overlay` 层 surface：既接收 `wl_pointer` 事件，也在同一
+  `wl_shm` 全屏双缓冲上绘制光圈与卡片；每帧只重绘 + `damage_buffer` 发生变化的小矩形，
+  其余像素保持透明。
+- 侧键水波纹/状态卡片由一次性子进程 `flash` 绘制：全屏 layer surface，
+  `keyboard_interactivity = None` 且**输入区域设为空 region（完全点击穿透）**，
+  动画结束（约 0.96s）自动退出；子进程不继承代理环境变量。
+- 侧键在音量模式中按下：先结束音量覆盖层（SIGTERM，覆盖层捕获后 flush 待定音量），
+  再照常执行静音/播放暂停动作。
+- 显示缩放：按 `wl_output` 的整数 scale 渲染；本机 KDE 分数缩放（1.25x）下合成器
+  会把 1x 缓冲上采样到物理分辨率（正常显示，略微软化）。
 
 ## 构建与测试
 
@@ -84,6 +105,7 @@ cargo build --release
 cargo test
 ./target/release/mouse-sidekey-rust selftest
 ./target/release/mouse-sidekey-rust check
+./target/release/mouse-sidekey-rust flash --color mute --card Unmute --x 1000 --y 500  # 手动看水波纹/卡片
 sh tests/run_tests.sh              # 单元测试+自检+冒烟+焦点断言
 sh tests/test_overlay_motion.sh    # 合成移动验证覆盖层退出
 sh tests/test_daemon_e2e.sh        # 合成侧键端到端（指针位置决定跑哪段）
@@ -114,3 +136,7 @@ pid 与日志在 `~/.local/state/mouse-sidekey-rust/`。
 - 覆盖层只建在一个 layer surface 上（输出由合成器选择），多显示器时
   事件坐标按该输出的几何偏移换算；当前实测环境为单显示器。
 - 按下侧键的那一下仍会先到达当前应用（被动监听的固有限制），与 Python 版相同。
+- 音量模式期间的点击会被覆盖层吞掉并退出模式（与旧版相同）；侧键 `flash`
+  子进程输入区域为空，完全点击穿透、不吞事件。
+- 卡片位置按光标所在屏幕的完整范围钳制（未扣除 KDE 面板工作区）。
+- 分数缩放（如 1.25x）下 `wl_output` 只报整数 scale，动画按 1x 渲染后由合成器上采样。
