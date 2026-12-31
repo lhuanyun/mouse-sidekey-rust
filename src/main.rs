@@ -2163,9 +2163,7 @@ impl Daemon {
         }
     }
 
-    /// 把焦点还回此前的非桌面窗口（备用：当前无调用点；滚轮不产生点击、不抢焦点，
-    /// 不需要它；若以后改回点击/按键触发菜单或覆盖层再重新接上）。
-    #[allow(dead_code)]
+    /// 把焦点还回此前的非桌面窗口（侧键触发后调用）。
     fn restore_focus(&mut self) {
         let current = kdo(&["getactivewindow"]);
         let current = current.trim().to_string();
@@ -2255,6 +2253,11 @@ impl Daemon {
             }
             _ => {}
         }
+        // 侧键（被动监听不 grab）那一下仍会到达窗口/桌面，KWin ClickToFocus
+        // 会把焦点切到桌面；动作做完后把焦点还回此前记住的非桌面窗口
+        // （若该窗口是最小化的，windowactivate 会把它还原/置前）。
+        // 只有侧键需要：滚轮不产生点击、不抢焦点，滚轮分支不要调用这里。
+        self.restore_focus();
     }
 
     /// radial-menu 显示中或刚收起时抑制滚轮：菜单是 layer surface，

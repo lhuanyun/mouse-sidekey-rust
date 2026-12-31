@@ -95,9 +95,12 @@ KDE Plasma 6 + Wayland 下 CX METAWAY M5 鼠标侧键工具（Rust 单二进制�
 1. **不 grab、不用 uinput**：evdev 只被动读。历史上 grab+uinput 转发反复卡死，禁止再走这条路。
 2. **不抢键盘焦点**：layer surface 的 `keyboard_interactivity` 必须是 `None`；从不绑定 `wl_keyboard`。
    `flash` 水波纹/卡片 surface 还必须保持**空输入区域**（点击穿透），不能给它输入区域。
-3. **ClickToFocus 焦点恢复（备用）**：KWin 默认点击聚焦，**点击**会激活桌面窗口。
-   滚轮和侧键都不产生点击，实测零焦点事件；`restore_focus()` 保留作备用（当前无调用点）。
-   若以后改回按键触发菜单/覆盖层，必须重新接上。
+3. **ClickToFocus 焦点恢复（仅侧键）**：KWin 默认点击聚焦，侧键按下的那一下仍会到达桌面窗口
+   （被动监听不 grab），可能把焦点切到桌面；因此**侧键**（X1 静音 / X2 播放暂停）动作后调用
+   `restore_focus()` 把焦点还回此前记住的非桌面窗口（若它最小化会被还原置前）。
+   **滚轮不产生点击、不抢焦点，滚轮分支一律不要调用 `restore_focus()`** —— 曾在「下下」
+   分支误接，导致在桌面滚两格向下时 `windowactivate prev_active`：焦点跳回旧窗口、
+   若旧窗口最小化还会把它还原。若以后改回点击/按键触发菜单/覆盖层，才需要重新考虑接上。
 4. **ydotool 用户级服务不要动**：`ydotool.service`（用户级，enabled）提供 socket，
    用户明确要求只检查、不修改。不要在启动脚本里接管/拉起 ydotoold。
 5. **唤出 radial-menu 不得移动指针**：用户明确要求不要归中/不要 `ydotool mousemove`；
