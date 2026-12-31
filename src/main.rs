@@ -2163,7 +2163,9 @@ impl Daemon {
         }
     }
 
-    /// 把焦点还回此前的非桌面窗口（菜单触发后用）。
+    /// 把焦点还回此前的非桌面窗口（备用：当前无调用点；滚轮不产生点击、不抢焦点，
+    /// 不需要它；若以后改回点击/按键触发菜单或覆盖层再重新接上）。
+    #[allow(dead_code)]
     fn restore_focus(&mut self) {
         let current = kdo(&["getactivewindow"]);
         let current = current.trim().to_string();
@@ -2329,8 +2331,11 @@ impl Daemon {
                 self.spawn_overlay();
             }
             WheelAction::Menu => {
+                // 滚轮不产生点击、不抢焦点，无需恢复焦点；
+                // 此前这里调 restore_focus() 会在桌面滚「下下」时
+                // windowactivate prev_active（把焦点跳回旧窗口，
+                // 若旧窗口已最小化还会把它还原）。
                 on_menu_button("滚轮 下下", &why);
-                self.restore_focus();
             }
             WheelAction::CtrlW | WheelAction::CtrlT => {
                 let (name, key) = if action == WheelAction::CtrlW {
